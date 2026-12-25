@@ -1,6 +1,7 @@
-use pf_core::{Document, MachineProfile, Point, PowerMode, power_to_s};
+use pf_core::{Document, FillGrouping, MachineProfile, Point, PowerMode, Rect, power_to_s};
 
 use crate::options::JobOptions;
+use crate::raster::{RasterScan, emit_raster_pass, emit_raster_row};
 use crate::toolpath::Toolpath;
 
 /// Writes G-code for toolpaths that already passed `validate`, in machine
@@ -43,17 +44,161 @@ pub fn emit(
     w.out
 }
 
-fn emit_toolpath(w: &mut Writer, toolpath: &Toolpath, profile: &MachineProfile) {
-    let Some((&start, rest)) = toolpath.points.split_first() else {
+pub(crate) fn emit_toolpath(w: &mut Writer, toolpath: &Toolpath, profile: &MachineProfile) {
+    let Some(&start) = toolpath.points.first() else {
         return;
     };
     // Validated speed is within [1, max feed], so it fits in u32.
     let feed = toolpath.speed.round() as u32;
     let s = power_to_s(profile, toolpath.power);
     w.rapid(start);
-    for &point in rest {
-        w.cut(point, feed, s);
+    for (cut, points) in crate::tabs::split_tabs(&toolpath.points, toolpath.closed, toolpath.tabs) {
+        for &point in points.iter().skip(1) {
+            w.cut_power(point, feed, if cut { s } else { 0 });
+        }
     }
+}
+
+/// Writes a single mixed vector/raster program in document layer order.
+pub(crate) fn emit_mixed(
+    toolpaths: &[Toolpath],
+    scans: &[RasterScan<'_>],
+    doc: &Document,
+    profile: &MachineProfile,
+    options: &JobOptions,
+) -> String {
+    if scans.is_empty() {
+        return emit(toolpaths, doc, profile, options);
+    }
+    let first_mode = doc
+        .layers()
+        .iter()
+        .find(|layer| {
+            layer.output_enabled
+                && (toolpaths.iter().any(|path| path.layer_id == layer.id)
+                    || scans.iter().any(|scan| scan.layer_id == layer.id))
+        })
+        .map_or(PowerMode::M4Dynamic, |layer| layer.power_mode);
+    let mut writer = Writer::default();
+    writer.comment("LaserCraft mixed job");
+    writer.line("G21 G90");
+    writer.laser_mode(first_mode);
+    if let Some(header) = &options.header {
+        writer.block(header);
+    }
+    for layer in doc.layers().iter().filter(|layer| layer.output_enabled) {
+        let layer_paths: Vec<_> = toolpaths
+            .iter()
+            .filter(|path| path.layer_id == layer.id)
+            .collect();
+        let layer_scans: Vec<_> = scans
+            .iter()
+            .filter(|scan| scan.layer_id == layer.id)
+            .collect();
+        if layer_paths.is_empty() && layer_scans.is_empty() {
+            continue;
+        }
+        for pass in 1..=layer.passes {
+            writer.comment(&format!(
+                "Layer {} pass {pass} of {}",
+                layer.name, layer.passes
+            ));
+            writer.laser_mode(layer.power_mode);
+            for path in &layer_paths {
+                if pass <= path.passes {
+                    emit_toolpath(&mut writer, path, profile);
+                }
+            }
+            emit_grouped_rasters(&mut writer, &layer_scans, profile, pass, layer.passes);
+        }
+    }
+    if let Some(footer) = &options.footer {
+        writer.block(footer);
+    }
+    writer.line("M5");
+    writer.finish()
+}
+
+fn emit_grouped_rasters(
+    writer: &mut Writer,
+    scans: &[&RasterScan<'_>],
+    profile: &MachineProfile,
+    pass: u32,
+    total_passes: u32,
+) {
+    let Some(first) = scans.first() else { return };
+    let active: Vec<_> = scans
+        .iter()
+        .copied()
+        .filter(|scan| pass <= scan.passes)
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+    match first.fill_grouping {
+        FillGrouping::Individual => {
+            for scan in active {
+                emit_raster_pass(writer, scan, profile, pass, total_passes);
+            }
+        }
+        FillGrouping::AllAtOnce => interleave_rasters(writer, &active, profile, pass, total_passes),
+        FillGrouping::Grouped => {
+            let mut groups: Vec<Vec<&RasterScan<'_>>> = Vec::new();
+            for scan in active {
+                let touching: Vec<usize> = groups
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, group)| {
+                        group
+                            .iter()
+                            .any(|member| nearby(member.bounds, scan.bounds))
+                            .then_some(index)
+                    })
+                    .collect();
+                if let Some(&first_group) = touching.first() {
+                    groups[first_group].push(scan);
+                    for &merge in touching.iter().skip(1).rev() {
+                        let moved = groups.remove(merge);
+                        groups[first_group].extend(moved);
+                    }
+                } else {
+                    groups.push(vec![scan]);
+                }
+            }
+            for group in groups {
+                interleave_rasters(writer, &group, profile, pass, total_passes);
+            }
+        }
+    }
+}
+
+fn interleave_rasters(
+    writer: &mut Writer,
+    scans: &[&RasterScan<'_>],
+    profile: &MachineProfile,
+    pass: u32,
+    total_passes: u32,
+) {
+    let rows = scans
+        .iter()
+        .map(|scan| scan.image.height() as usize)
+        .max()
+        .unwrap_or(0);
+    for row in 0..rows {
+        for scan in scans {
+            if row < scan.image.height() as usize {
+                emit_raster_row(writer, scan, profile, pass, total_passes, row);
+            }
+        }
+    }
+}
+
+fn nearby(a: Rect, b: Rect) -> bool {
+    let gap = 0.1;
+    a.min.x <= b.max.x + gap
+        && a.max.x + gap >= b.min.x
+        && a.min.y <= b.max.y + gap
+        && a.max.y + gap >= b.min.y
 }
 
 /// Coordinate in mm with 3 decimals and trailing zeros trimmed.
@@ -85,7 +230,7 @@ fn sanitize_comment(text: &str) -> String {
 
 /// Tracks modal state so `F` and `S` are written only when they change.
 #[derive(Default)]
-struct Writer {
+pub(crate) struct Writer {
     out: String,
     feed: Option<u32>,
     power: Option<u32>,
@@ -93,7 +238,11 @@ struct Writer {
 }
 
 impl Writer {
-    fn line(&mut self, text: &str) {
+    pub(crate) fn finish(self) -> String {
+        self.out
+    }
+
+    pub(crate) fn line(&mut self, text: &str) {
         self.out.push_str(text);
         self.out.push('\n');
     }
@@ -104,11 +253,11 @@ impl Writer {
         }
     }
 
-    fn comment(&mut self, text: &str) {
+    pub(crate) fn comment(&mut self, text: &str) {
         self.line(&format!("; {}", sanitize_comment(text)));
     }
 
-    fn laser_mode(&mut self, mode: PowerMode) {
+    pub(crate) fn laser_mode(&mut self, mode: PowerMode) {
         if self.mode == Some(mode) {
             return;
         }
@@ -122,7 +271,7 @@ impl Writer {
 
     /// GRBL laser mode keeps the laser off during G0. `S` is restated on the
     /// next G1 so every cut is self-describing.
-    fn rapid(&mut self, to: Point) {
+    pub(crate) fn rapid(&mut self, to: Point) {
         self.line(&format!(
             "G0 X{} Y{}",
             format_coord(to.x),
@@ -131,7 +280,7 @@ impl Writer {
         self.power = None;
     }
 
-    fn cut(&mut self, to: Point, feed: u32, s: u32) {
+    pub(crate) fn cut_power(&mut self, to: Point, feed: u32, s: u32) {
         let mut text = format!("G1 X{} Y{}", format_coord(to.x), format_coord(to.y));
         if self.feed != Some(feed) {
             text.push_str(&format!(" F{feed}"));
@@ -179,10 +328,10 @@ mod tests {
         let mut w = Writer::default();
         w.laser_mode(PowerMode::M4Dynamic);
         w.rapid(Point::new(1.0, 2.0));
-        w.cut(Point::new(3.0, 2.0), 1200, 500);
-        w.cut(Point::new(3.0, 4.0), 1200, 500);
-        w.cut(Point::new(5.0, 4.0), 900, 500);
-        w.cut(Point::new(5.0, 6.0), 900, 300);
+        w.cut_power(Point::new(3.0, 2.0), 1200, 500);
+        w.cut_power(Point::new(3.0, 4.0), 1200, 500);
+        w.cut_power(Point::new(5.0, 4.0), 900, 500);
+        w.cut_power(Point::new(5.0, 6.0), 900, 300);
         assert_eq!(
             w.out,
             "M4 S0\nG0 X1 Y2\nG1 X3 Y2 F1200 S500\nG1 X3 Y4\nG1 X5 Y4 F900\nG1 X5 Y6 S300\n"
@@ -246,6 +395,7 @@ mod tests {
             power: 10.0,
             passes: 1,
             power_mode: PowerMode::M4Dynamic,
+            tabs: pf_core::TabSettings::default(),
         };
         let mut w = Writer::default();
         emit_toolpath(&mut w, &t, &MachineProfile::default());

@@ -44,7 +44,7 @@ pub fn describe(warning: &ImportWarning) -> String {
             element(id)
         ),
         ImportWarning::FillOnlyShape { id } => format!(
-            "{} has a fill but no stroke, so it went on a Fill layer, which is not output yet.",
+            "{} has a fill but no stroke, so it went on a Fill layer. Review its hatch spacing and angle before output.",
             element(id)
         ),
         ImportWarning::UnsupportedPaint { id } => format!(

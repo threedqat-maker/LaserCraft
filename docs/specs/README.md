@@ -13,7 +13,7 @@ guardrails, and implementation phases.
 | 4 | [GUI MVP](04-gui-mvp.md) | **M2:** design → preview → export in the GUI |
 | 5 | [GRBL connection, read-only](05-grbl-readonly.md) | |
 | 6 | [Machine control and streaming](06-machine-control.md) ⚠️ | **M3:** first real cut |
-| 7 | [Raster engraving](07-raster-engraving.md) | **M4:** engrave a photo |
+| 7 | [Raster images and tracing](07-raster-engraving.md) | **M4:** engrave a photo (later 7.3) |
 | 8 | [Vector fill and cut quality](08-vector-fill.md) | |
 | 9 | [Project files](09-project-files.md) ⚠️ | |
 | 10 | [Editing tools and polish](10-editing-tools.md) | |

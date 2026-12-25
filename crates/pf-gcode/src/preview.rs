@@ -1,27 +1,41 @@
-use pf_core::{LayerId, MachineProfile, Point};
+use pf_core::{LayerId, MachineProfile, Point, Rect};
 
 use crate::estimate::{JobEstimate, estimate};
+use crate::raster::RasterScan;
 use crate::toolpath::Toolpath;
 
 /// What a job will do, for drawing: laser-on polylines, laser-off moves
 /// between them and the time estimate. Machine coordinates (mm).
 #[derive(Debug, Clone, PartialEq)]
 pub struct JobPreview {
-    /// One entry per toolpath; repeated passes are not repeated here.
+    /// Laser-on spans in execution order; repeated passes are not repeated here.
     pub cuts: Vec<(LayerId, Vec<Point>)>,
+    /// Laser-off feed moves that form tab bridges within closed contours.
+    pub bridges: Vec<(LayerId, Vec<Point>)>,
     /// Rapid moves in execution order, passes included. Zero-length moves
     /// are left out.
     pub travels: Vec<(Point, Point)>,
+    /// Physical extents of raster engravings, in document coordinates.
+    pub raster_bounds: Vec<(LayerId, Rect)>,
     pub estimate: JobEstimate,
 }
 
 /// Follows toolpaths from `prepare_job` in the order `emit` writes them,
 /// starting at machine (0, 0) like `estimate`.
 pub fn preview(toolpaths: &[Toolpath], profile: &MachineProfile) -> JobPreview {
-    let cuts = toolpaths
-        .iter()
-        .map(|t| (t.layer_id, t.points.clone()))
-        .collect();
+    let mut cuts = Vec::new();
+    let mut bridges = Vec::new();
+    for toolpath in toolpaths {
+        for (cut, points) in
+            crate::tabs::split_tabs(&toolpath.points, toolpath.closed, toolpath.tabs)
+        {
+            if cut {
+                cuts.push((toolpath.layer_id, points));
+            } else {
+                bridges.push((toolpath.layer_id, points));
+            }
+        }
+    }
 
     let mut travels = Vec::new();
     let mut position = Point::ORIGIN;
@@ -43,9 +57,64 @@ pub fn preview(toolpaths: &[Toolpath], profile: &MachineProfile) -> JobPreview {
 
     JobPreview {
         cuts,
+        bridges,
         travels,
+        raster_bounds: Vec::new(),
         estimate: estimate(toolpaths, profile),
     }
+}
+
+/// Adds raster image extents and a conservative scan time estimate to the
+/// vector preview. The raster preview is represented by its bounds so drawing
+/// the preview never creates one GUI primitive per raster pixel.
+pub fn preview_with_rasters(
+    toolpaths: &[Toolpath],
+    scans: &[RasterScan<'_>],
+    profile: &MachineProfile,
+) -> JobPreview {
+    let mut result = preview(toolpaths, profile);
+    let mut position = Point::ORIGIN;
+    let mut cut_mm = result.estimate.cut_mm;
+    let mut travel_mm = result.estimate.travel_mm;
+    let mut cut_minutes = result.estimate.seconds / 60.0;
+    let mut travel_minutes = 0.0;
+    for scan in scans {
+        let bounds = crate::raster::scan_swept_bounds(scan, Point::ORIGIN);
+        result.raster_bounds.push((scan.layer_id, bounds));
+        let (width, height) = crate::raster::scan_plane_size(scan);
+        let rows = f64::from(scan.image.height());
+        let pixel_height = height / rows;
+        let scan_length = width * rows * f64::from(scan.passes);
+        let travel_length = (height + scan.overscan_mm * 2.0 * rows) * f64::from(scan.passes);
+        cut_mm += scan_length;
+        travel_mm += travel_length;
+        cut_minutes += scan_length / scan.speed_mm_min;
+        travel_minutes += travel_length / profile.max_feed_mm_min();
+        let (sin, cos) = scan.scan_angle_deg.to_radians().sin_cos();
+        let center = Point::new(
+            (scan.bounds.min.x + scan.bounds.max.x) * 0.5 - scan.job_origin.document_zero().x,
+            (scan.bounds.min.y + scan.bounds.max.y) * 0.5 - scan.job_origin.document_zero().y,
+        );
+        let first_row = Point::new(
+            center.x - cos * (width * 0.5 + scan.overscan_mm)
+                + sin * (height * 0.5 - pixel_height * 0.5),
+            center.y
+                - sin * (width * 0.5 + scan.overscan_mm)
+                - cos * (height * 0.5 - pixel_height * 0.5),
+        );
+        travel_mm += position.distance(first_row);
+        travel_minutes += position.distance(first_row) / profile.max_feed_mm_min();
+        position = Point::new(
+            scan.bounds.max.x - scan.job_origin.document_zero().x,
+            scan.bounds.min.y - scan.job_origin.document_zero().y,
+        );
+    }
+    result.estimate = JobEstimate {
+        cut_mm,
+        travel_mm,
+        seconds: (cut_minutes + travel_minutes) * 60.0,
+    };
+    result
 }
 
 #[cfg(test)]
@@ -62,6 +131,7 @@ mod tests {
             power: 10.0,
             passes,
             power_mode: PowerMode::M4Dynamic,
+            tabs: pf_core::TabSettings::default(),
         }
     }
 

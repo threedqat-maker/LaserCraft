@@ -19,7 +19,9 @@ mod snapshot;
 mod stream;
 mod transport;
 
-pub use connection::{ConnectOptions, Connection, DEFAULT_POLL_HZ, POLL_HZ_RANGE, connect};
+pub use connection::{
+    ConnectOptions, Connection, DEFAULT_POLL_HZ, POLL_HZ_RANGE, connect, connect_tcp,
+};
 pub use control::{ControlRequest, JobRequest};
 pub use error::DeviceError;
 pub use event::{ConnectionState, DeviceEvent};
@@ -49,4 +51,5 @@ pub use protocol::status::{
 };
 pub use snapshot::{DeviceSnapshot, LinkState};
 pub use stream::{DEFAULT_RX_BUFFER_BYTES, StreamError, StreamMode, Streamer, rx_capacity};
+pub use transport::TcpSettings;
 pub use transport::{COMMON_BAUD_RATES, DEFAULT_BAUD, PortInfo, SerialSettings, list_ports};

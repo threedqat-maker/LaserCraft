@@ -150,6 +150,7 @@ mod tests {
             speed: 1000.0,
             passes: 1,
             power_mode: PowerMode::M4Dynamic,
+            tabs: pf_core::TabSettings::default(),
         };
         assert_eq!(job_bounds(&[]), None);
         let bounds = job_bounds(&[

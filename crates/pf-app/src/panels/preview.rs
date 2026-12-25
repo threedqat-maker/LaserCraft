@@ -78,13 +78,18 @@ pub fn describe_gcode_error(err: &GcodeError, doc: &Document) -> String {
             origin_name(*origin)
         ),
         GcodeError::NothingToOutput => {
-            String::from("Nothing to output: no enabled Line layer has any shapes.")
+            String::from("Nothing to output: no enabled Line or Image layer has any artwork.")
         }
         GcodeError::FrameOutOfBounds { .. } => String::from("The frame would leave the work area."),
         GcodeError::InvalidFramePower { power, max } => {
             format!("Frame power {power} % is above the profile's frame power of {max} %.")
         }
-        GcodeError::InvalidTemplateChar { .. } | GcodeError::Geometry(_) => err.to_string(),
+        GcodeError::InvalidRasterScan { .. } => {
+            String::from("Raster image size or scan settings are invalid.")
+        }
+        GcodeError::InvalidTemplateChar { .. }
+        | GcodeError::RasterProcessing(_)
+        | GcodeError::Geometry(_) => err.to_string(),
     }
 }
 

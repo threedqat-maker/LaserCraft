@@ -14,7 +14,7 @@ use crate::event::{ConnectionState, DeviceEvent};
 use crate::protocol::outgoing::Outgoing;
 use crate::protocol::readonly::ReadOnlyRequest;
 use crate::session::{Action, Session};
-use crate::transport::{SerialSettings, SerialTransport, Transport};
+use crate::transport::{SerialSettings, SerialTransport, TcpSettings, TcpTransport, Transport};
 
 pub const DEFAULT_POLL_HZ: u8 = 5;
 pub const POLL_HZ_RANGE: RangeInclusive<u8> = 1..=10;
@@ -79,6 +79,20 @@ pub fn connect(options: ConnectOptions) -> Result<Connection, DeviceError> {
         move || SerialTransport::open(&serial),
         options.poll_interval(),
     )
+}
+
+/// Connects to a GRBL controller over TCP. The session and safety rules are
+/// identical to a serial connection; the socket is opened on the worker thread.
+pub fn connect_tcp(settings: TcpSettings, poll_hz: u8) -> Result<Connection, DeviceError> {
+    start(
+        move || TcpTransport::open(&settings),
+        poll_interval(poll_hz),
+    )
+}
+
+fn poll_interval(poll_hz: u8) -> Duration {
+    let hz = poll_hz.clamp(*POLL_HZ_RANGE.start(), *POLL_HZ_RANGE.end());
+    Duration::from_secs(1) / u32::from(hz)
 }
 
 fn start<T, F>(open: F, poll_interval: Duration) -> Result<Connection, DeviceError>

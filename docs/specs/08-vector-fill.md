@@ -10,12 +10,11 @@
   * Tabs leave uncut bridges of a configured width and count.
   * Every feature has golden tests.
 
+**Current implementation:** even-odd/non-zero scanline fill, cross-hatch, all-at-once/grouped/individual fill grouping, layer controls, solid canvas fill-rule rendering, shared preview/G-code toolpaths, signed closed-path kerf compensation, bounded deterministic 2-opt travel improvement, and opt-in cut tabs are implemented locally. Automated and manual verification remains open.
+
 ## 2. Tech Stack and Architecture
-* **Crates:** `pf-core` (polygon ops, hatching, offsets), `pf-gcode` (fill emission, ordering, tabs).
-* **Geometry dependency (Decision):**
-  * **Option A (recommended):** `i_overlay = "9.1"` (⚠️ approve) for robust offsets and boolean ops, later reused in Phase 10.
-  * **Option B:** hand-rolled scanline hatching (no dependency) with offsets limited to simple polygons.
-  * Hatching itself is always hand-rolled: intersect horizontal lines with polygon edges, then sort the crossings.
+* **Crates:** `pf-core` (fill settings and scanline hatching), `pf-gcode` (fill emission, kerf compensation, ordering, tabs).
+* **Geometry:** reuses the workspace `geo` dependency for closed-path buffering and canvas boolean fill. Scanline hatching is hand-rolled: intersect hatch rows with polygon edges and sort crossings.
 * **Ordering:** 2-opt improvement on top of nearest neighbor, bounded by an iteration budget so it stays deterministic.
 
 ## 3. Executable Commands
@@ -54,9 +53,9 @@
 * **Never do:** Never let a kerf offset move a path outside the work area without validation. Never make tabs the default (opt-in only). Never use randomized ordering heuristics.
 
 ## 7. Implementation Phases
-* **8.1 Hatching:** scanline polygon fill with fill rules and angle/cross-hatch. Unit tests.
-* **8.2 Fill G-code:** fill layer emission with bidirectional rows and overscan. Goldens.
-* **8.3 Offsets:** kerf offset (Option A or B per the decision). Fixture tests.
-* **8.4 Ordering:** 2-opt and layer priority. Benchmark fixture, goldens.
-* **8.5 Tabs:** tab splitting. Goldens.
-* **8.6 GUI:** layer panel controls and preview of fill and tabs.
+* **8.1 Hatching (implemented locally):** scanline polygon fill with even-odd/non-zero fill rules, grouping modes, angle, and cross-hatch. Manual verification remains.
+* **8.2 Fill G-code (implemented locally):** Fill layer hatches use the shared job planner and are included in preview and G-code. Golden verification remains.
+* **8.3 Offsets (partially implemented locally):** signed kerf offset on Line layers affects closed paths only; nested paths invert direction. Robustness verification remains.
+* **8.4 Ordering (implemented locally):** bounded 2-opt within same-layer, same-depth paths; benchmark fixture and goldens remain.
+* **8.5 Tabs (implemented locally):** evenly spaced uncut bridges on closed Line paths, with laser-off G-code spans; golden verification remains.
+* **8.6 GUI (implemented locally):** layer controls for fill, kerf, and tabs; preview draws the uncut tab spans in amber.

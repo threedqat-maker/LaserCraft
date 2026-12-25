@@ -5,7 +5,7 @@ use pf_device::{
 
 use crate::actions;
 use crate::panels::console::describe_alarm;
-use crate::state::AppState;
+use crate::state::{AppState, ConnectionMethod};
 
 /// Requested while drawing, run afterwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,58 +75,74 @@ fn connection_section(ui: &mut egui::Ui, state: &mut AppState, wanted: &mut Vec<
             .num_columns(2)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Port");
-                ui.horizontal(|ui| {
-                    let shown = if device.port.is_empty() {
-                        "Select a port"
-                    } else {
-                        device.port.as_str()
-                    };
-                    egui::ComboBox::from_id_salt("device_port")
-                        .selected_text(shown.to_owned())
-                        .show_ui(ui, |ui| {
-                            for port in &device.ports {
-                                let label = match &port.description {
-                                    Some(description) => format!("{} – {description}", port.name),
-                                    None => port.name.clone(),
-                                };
-                                ui.selectable_value(&mut device.port, port.name.clone(), label);
-                            }
-                            if device.ports.is_empty() {
-                                ui.weak("No ports found");
-                            }
-                        });
-                    if ui
-                        .button("⟳")
-                        .on_hover_text("Refresh the port list")
-                        .clicked()
-                    {
-                        wanted.push(DeviceAction::RefreshPorts);
-                    }
-                });
-                ui.end_row();
-
-                ui.label("Baud rate");
-                egui::ComboBox::from_id_salt("device_baud")
-                    .selected_text(device.baud.to_string())
+                ui.label("Connection");
+                egui::ComboBox::from_id_salt("device_connection_method")
+                    .selected_text(match device.connection_method {
+                        ConnectionMethod::Serial => "Serial / USB",
+                        ConnectionMethod::Network => "Wi-Fi / Ethernet (TCP)",
+                    })
                     .show_ui(ui, |ui| {
-                        for baud in COMMON_BAUD_RATES {
-                            ui.selectable_value(&mut device.baud, baud, baud.to_string());
-                        }
+                        ui.selectable_value(&mut device.connection_method, ConnectionMethod::Serial, "Serial / USB");
+                        ui.selectable_value(&mut device.connection_method, ConnectionMethod::Network, "Wi-Fi / Ethernet (TCP)");
                     });
                 ui.end_row();
+
+                match device.connection_method {
+                    ConnectionMethod::Serial => {
+                        ui.label("Port");
+                        ui.horizontal(|ui| {
+                            let shown = if device.port.is_empty() { "Select a port" } else { device.port.as_str() };
+                            egui::ComboBox::from_id_salt("device_port")
+                                .selected_text(shown.to_owned())
+                                .show_ui(ui, |ui| {
+                                    for port in &device.ports {
+                                        let label = match &port.description {
+                                            Some(description) => format!("{} – {description}", port.name),
+                                            None => port.name.clone(),
+                                        };
+                                        ui.selectable_value(&mut device.port, port.name.clone(), label);
+                                    }
+                                    if device.ports.is_empty() { ui.weak("No ports found"); }
+                                });
+                            if ui.button("⟳").on_hover_text("Refresh the port list").clicked() {
+                                wanted.push(DeviceAction::RefreshPorts);
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Baud rate");
+                        egui::ComboBox::from_id_salt("device_baud")
+                            .selected_text(device.baud.to_string())
+                            .show_ui(ui, |ui| {
+                                for baud in COMMON_BAUD_RATES {
+                                    ui.selectable_value(&mut device.baud, baud, baud.to_string());
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("DTR");
+                        ui.checkbox(&mut device.dtr, "Assert DTR on connect")
+                            .on_hover_text("On Arduino-based boards DTR resets GRBL. Leave off unless the board sends nothing without it.");
+                        ui.end_row();
+                    }
+                    ConnectionMethod::Network => {
+                        ui.label("IP / Hostname");
+                        ui.add(egui::TextEdit::singleline(&mut device.network_host).hint_text("e.g. 192.168.1.20"));
+                        ui.end_row();
+
+                        ui.label("TCP port");
+                        ui.add(egui::DragValue::new(&mut device.network_port).range(1..=u16::MAX));
+                        ui.end_row();
+                        ui.end_row();
+                        ui.label(egui::RichText::new("Use the port configured by the controller (often 23). The laser must be reachable on your network.").weak().small());
+                        ui.end_row();
+                    }
+                }
 
                 ui.label("Status rate");
                 ui.add(egui::Slider::new(&mut device.poll_hz, POLL_HZ_RANGE).suffix(" Hz"));
                 ui.end_row();
 
-                ui.label("DTR");
-                ui.checkbox(&mut device.dtr, "Assert DTR on connect")
-                    .on_hover_text(
-                        "On Arduino-based boards DTR resets GRBL. Leave off unless the \
-                         board sends nothing without it. See docs/hardware/dtr.md.",
-                    );
-                ui.end_row();
             });
     });
 
@@ -136,7 +152,12 @@ fn connection_section(ui: &mut egui::Ui, state: &mut AppState, wanted: &mut Vec<
                 wanted.push(DeviceAction::Disconnect);
             }
         } else {
-            let can_connect = !device.port.is_empty();
+            let can_connect = match device.connection_method {
+                ConnectionMethod::Serial => !device.port.is_empty(),
+                ConnectionMethod::Network => {
+                    !device.network_host.trim().is_empty() && device.network_port != 0
+                }
+            };
             if ui
                 .add_enabled(can_connect, egui::Button::new("Connect"))
                 .on_hover_text("Reads status, settings and build info; nothing moves")

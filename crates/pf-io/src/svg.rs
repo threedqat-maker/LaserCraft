@@ -27,13 +27,44 @@ impl Default for SvgImportOptions {
 pub struct SvgImport {
     pub document: Document,
     pub warnings: Vec<ImportWarning>,
+    /// Text elements with an SVG id and a single plain text node, mapped to the
+    /// imported shape index so the editor can retain source text/style data.
+    pub editable_text: Vec<ImportedSvgText>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedSvgText {
+    pub shape_index: usize,
+    pub text: String,
+    pub font_family: String,
+    pub size_mm: f64,
+    pub bold: bool,
+    pub italic: bool,
 }
 
 /// Imports an SVG into a new document. The page's bottom-left corner lands
 /// on document (0, 0); Y points up. Shapes go on one layer per stroke color.
 pub fn import_svg(bytes: &[u8], opts: &SvgImportOptions) -> Result<SvgImport, IoError> {
+    import_svg_mode(bytes, opts, false)
+}
+
+/// Imports an SVG and converts text elements to vector outlines using fonts
+/// installed on the current computer.
+pub fn import_svg_with_text(bytes: &[u8], opts: &SvgImportOptions) -> Result<SvgImport, IoError> {
+    import_svg_mode(bytes, opts, true)
+}
+
+fn import_svg_mode(
+    bytes: &[u8],
+    opts: &SvgImportOptions,
+    include_text: bool,
+) -> Result<SvgImport, IoError> {
     let dpi = usvg_dpi(opts.dpi)?;
-    let svg = svg_convert::convert(bytes, dpi)?;
+    let svg = if include_text {
+        svg_convert::convert_with_text(bytes, dpi, true)?
+    } else {
+        svg_convert::convert(bytes, dpi)?
+    };
 
     // usvg turned physical units into px with this same f32 DPI, so they
     // cancel out exactly here.
@@ -51,12 +82,39 @@ pub fn import_svg(bytes: &[u8], opts: &SvgImportOptions) -> Result<SvgImport, Io
 
     let mut document = Document::new();
     let mut layers = ColorLayers::default();
-    for item in svg.paths {
+    let mut editable_text = Vec::new();
+    for (shape_index, item) in svg.paths.into_iter().enumerate() {
         let layer = layers.layer_for(&mut document, item.color, item.mode)?;
         let path = item.path.transform(&to_document);
         document.add_shape(ShapeKind::Path(path), Transform::identity(), layer)?;
+        if let Some(text) = item.editable_text {
+            editable_text.push(ImportedSvgText {
+                shape_index,
+                text: text.text,
+                font_family: text.font_family,
+                size_mm: text.font_size_px * mm_per_px,
+                bold: text.bold,
+                italic: text.italic,
+            });
+        }
     }
-    Ok(SvgImport { document, warnings })
+    Ok(SvgImport {
+        document,
+        warnings,
+        editable_text,
+    })
+}
+
+/// Returns the distinct font family names installed on this computer.
+pub fn installed_font_families() -> Vec<String> {
+    let database = svg_convert::system_font_database();
+    let mut families: Vec<String> = database
+        .faces()
+        .flat_map(|face| face.families.iter().map(|(family, _)| family.clone()))
+        .collect();
+    families.sort_unstable_by_key(|family| family.to_lowercase());
+    families.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    families
 }
 
 fn usvg_dpi(dpi: f64) -> Result<f32, UnitsError> {

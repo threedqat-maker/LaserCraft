@@ -1,10 +1,11 @@
 use pf_core::Point;
+use serde::{Deserialize, Serialize};
 
 /// Default chord tolerance for flattening curves (mm).
 pub const DEFAULT_FLATTEN_TOLERANCE: f64 = 0.01;
 
 /// Where the job sits relative to machine coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub enum JobOrigin {
     /// Document coordinates are machine coordinates.
     #[default]
@@ -23,7 +24,7 @@ impl JobOrigin {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobOptions {
     pub origin: JobOrigin,
     /// Emitted verbatim after the built-in header.

@@ -7,6 +7,7 @@
   * Users can draw rectangles, ellipses, lines, and polygons, and edit path nodes, without leaving the app.
   * Text renders to vector paths from system or bundled TTF/OTF fonts.
   * Align/distribute, grid/circular arrays, and union/difference/intersection all work and are undoable.
+  * Right-clicking an object or image opens a context menu with shared actions and only the tools relevant to the clicked item; clicking an unselected item targets it without losing an existing multi-selection when the clicked item is already part of it.
   * Material presets (named layer settings) and multiple machine profiles can be created, selected, and persisted.
   * All new geometry logic lives in `pf-core` with tests.
 
@@ -50,9 +51,10 @@
 
 ## 7. Implementation Phases
 * **10.1 Drawing tools:** the `Tool` enum, plus rect/ellipse/line/polygon tools.
-* **10.2 Node editing:** node operations in `pf-core` with tests, and the node tool.
+* **10.2 Node editing:** node operations in `pf-core` with tests, and the node tool, including drag-box selection of multiple anchors on selected vectors.
 * **10.3 Align/distribute and arrays:** pure functions, tests, toolbar UI.
 * **10.4 Boolean ops:** ⚠️ `i_overlay`. Union/difference/intersection with fixture tests.
 * **10.5 Text:** ⚠️ `ttf-parser`. Text-to-path, text tool, font selection.
 * **10.6 Material presets:** model, persistence, UI.
 * **10.7 Multiple machine profiles:** persistence, selection, per-profile safety clamping.
+* **10.8 Object/image context menus (initial implementation):** right-click hit-testing and selection behavior; cut/copy/paste/duplicate/delete, select all, group/ungroup, and type-specific Edit Text, Trace Image, Edit Nodes, and Round Corners actions. Clipboard is in-memory for the current session; copied objects do not preserve nested group structure yet.

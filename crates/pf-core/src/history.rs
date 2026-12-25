@@ -9,9 +9,9 @@ use std::collections::{HashMap, HashSet};
 
 use thiserror::Error;
 
-use crate::document::{Document, DocumentError};
-use crate::layer::{Layer, LayerId, LayerMode, PowerMode};
-use crate::shape::{Shape, ShapeId};
+use crate::document::{Document, DocumentError, Group, GroupId, GroupMember};
+use crate::layer::{FillSettings, Layer, LayerId, LayerMode, PowerMode, TabSettings};
+use crate::shape::{Shape, ShapeId, ShapeKind};
 use crate::transform::Transform;
 
 /// Older entries are dropped beyond this many undo steps.
@@ -33,8 +33,56 @@ pub enum Command {
     /// layer joins the first existing layer with the same color and mode,
     /// or is appended as a new layer.
     ImportDocument(Document),
+    /// Creates a new laser-processing layer.
+    AddLayer {
+        name: String,
+        color: [u8; 3],
+    },
+    AddLayerWithMode {
+        name: String,
+        color: [u8; 3],
+        mode: LayerMode,
+    },
+    /// Creates a layer and moves the listed shapes to it as one undoable edit.
+    AddLayerAndAssign {
+        name: String,
+        color: [u8; 3],
+        mode: LayerMode,
+        ids: Vec<ShapeId>,
+    },
+    RemoveEmptyLayers {
+        ids: Vec<LayerId>,
+    },
+    /// Adds one new shape to an existing layer, or creates the default layer
+    /// when the document has none.
+    CreateShape {
+        kind: ShapeKind,
+        transform: Transform,
+        layer: Option<LayerId>,
+    },
+    /// Replaces a shape's path representation and transform, preserving ID and layer.
+    SetShapeGeometry {
+        id: ShapeId,
+        kind: ShapeKind,
+        transform: Transform,
+    },
+    /// Replaces the grouping hierarchy as one undoable document edit.
+    SetGroups {
+        label: &'static str,
+        groups: Vec<Group>,
+    },
     /// New transforms for existing shapes.
     SetTransforms(Vec<(ShapeId, Transform)>),
+    SetShapesLocked {
+        ids: Vec<ShapeId>,
+        locked: bool,
+    },
+    SetDrawOrder(Vec<ShapeId>),
+    /// Applies a group of edits as one all-or-nothing undo step.
+    Batch {
+        label: &'static str,
+        commands: Vec<Command>,
+    },
     DeleteShapes(Vec<ShapeId>),
     AssignShapes {
         ids: Vec<ShapeId>,
@@ -44,9 +92,29 @@ pub enum Command {
         id: LayerId,
         name: String,
     },
+    SetLayerColor {
+        id: LayerId,
+        color: [u8; 3],
+    },
     SetLayerMode {
         id: LayerId,
         mode: LayerMode,
+    },
+    SetLayerImageSettings {
+        id: LayerId,
+        settings: crate::RasterSettings,
+    },
+    SetLayerFillSettings {
+        id: LayerId,
+        settings: FillSettings,
+    },
+    SetLayerKerfOffset {
+        id: LayerId,
+        offset_mm: f64,
+    },
+    SetLayerTabSettings {
+        id: LayerId,
+        settings: TabSettings,
     },
     SetLayerSpeed {
         id: LayerId,
@@ -79,11 +147,32 @@ impl Command {
     pub fn label(&self) -> &'static str {
         match self {
             Command::ImportDocument(_) => "Import",
+            Command::AddLayer { .. } => "Add layer",
+            Command::AddLayerWithMode { .. } => "Add layer",
+            Command::AddLayerAndAssign { .. } => "Add and assign layer",
+            Command::RemoveEmptyLayers { .. } => "Remove empty layers",
+            Command::CreateShape { .. } => "Draw shape",
+            Command::SetShapeGeometry { .. } => "Edit node",
+            Command::SetGroups { label, .. } => label,
             Command::SetTransforms(_) => "Transform",
+            Command::SetShapesLocked { locked, .. } => {
+                if *locked {
+                    "Lock shapes"
+                } else {
+                    "Unlock shapes"
+                }
+            }
+            Command::SetDrawOrder(_) => "Change draw order",
+            Command::Batch { label, .. } => label,
             Command::DeleteShapes(_) => "Delete",
             Command::AssignShapes { .. } => "Assign to layer",
             Command::SetLayerName { .. } => "Rename layer",
+            Command::SetLayerColor { .. } => "Change layer color",
             Command::SetLayerMode { .. } => "Change layer mode",
+            Command::SetLayerImageSettings { .. } => "Change image settings",
+            Command::SetLayerFillSettings { .. } => "Change fill settings",
+            Command::SetLayerKerfOffset { .. } => "Change kerf offset",
+            Command::SetLayerTabSettings { .. } => "Change cut tabs",
             Command::SetLayerSpeed { .. } => "Change speed",
             Command::SetLayerPower { .. } => "Change power",
             Command::SetLayerPasses { .. } => "Change passes",
@@ -99,8 +188,14 @@ impl Command {
             Command::SetTransforms(items) => {
                 Some(MergeKey::Shapes(items.iter().map(|(id, _)| *id).collect()))
             }
+            Command::SetShapeGeometry { id, .. } => Some(MergeKey::Geometry(*id)),
             Command::SetLayerName { id, .. }
+            | Command::SetLayerColor { id, .. }
             | Command::SetLayerMode { id, .. }
+            | Command::SetLayerImageSettings { id, .. }
+            | Command::SetLayerFillSettings { id, .. }
+            | Command::SetLayerKerfOffset { id, .. }
+            | Command::SetLayerTabSettings { id, .. }
             | Command::SetLayerSpeed { id, .. }
             | Command::SetLayerPower { id, .. }
             | Command::SetLayerPasses { id, .. }
@@ -114,6 +209,7 @@ impl Command {
 #[derive(Debug, Clone, PartialEq)]
 enum MergeKey {
     Shapes(Vec<ShapeId>),
+    Geometry(ShapeId),
     Layer(LayerId, &'static str), // the label tells the edited field apart
 }
 
@@ -129,7 +225,12 @@ enum Change {
         shapes: Vec<(usize, Shape)>,
     },
     Transforms(Vec<(ShapeId, Transform, Transform)>), // shape, from, to
-    Assign(Vec<(ShapeId, LayerId, LayerId)>),         // shape, from, to
+    Locked(Vec<(ShapeId, bool, bool)>),
+    DrawOrder {
+        before: Vec<ShapeId>,
+        after: Vec<ShapeId>,
+    },
+    Assign(Vec<(ShapeId, LayerId, LayerId)>), // shape, from, to
     Layer {
         before: Layer,
         after: Layer,
@@ -139,6 +240,18 @@ enum Change {
         from: usize,
         to: usize,
     },
+    Geometry {
+        id: ShapeId,
+        before_kind: ShapeKind,
+        before_transform: Transform,
+        after_kind: ShapeKind,
+        after_transform: Transform,
+    },
+    Groups {
+        before: Vec<Group>,
+        after: Vec<Group>,
+    },
+    Batch(Vec<Change>),
 }
 
 impl Change {
@@ -159,6 +272,17 @@ impl Change {
                     .map(|&(id, from, to)| (id, to, from))
                     .collect(),
             ),
+            Change::Locked(items) => Change::Locked(
+                items
+                    .iter()
+                    .rev()
+                    .map(|&(id, from, to)| (id, to, from))
+                    .collect(),
+            ),
+            Change::DrawOrder { before, after } => Change::DrawOrder {
+                before: after.clone(),
+                after: before.clone(),
+            },
             Change::Assign(items) => Change::Assign(
                 items
                     .iter()
@@ -175,6 +299,26 @@ impl Change {
                 from: *to,
                 to: *from,
             },
+            Change::Geometry {
+                id,
+                before_kind,
+                before_transform,
+                after_kind,
+                after_transform,
+            } => Change::Geometry {
+                id: *id,
+                before_kind: after_kind.clone(),
+                before_transform: *after_transform,
+                after_kind: before_kind.clone(),
+                after_transform: *before_transform,
+            },
+            Change::Groups { before, after } => Change::Groups {
+                before: after.clone(),
+                after: before.clone(),
+            },
+            Change::Batch(changes) => {
+                Change::Batch(changes.iter().rev().map(Change::inverse).collect())
+            }
         }
     }
 
@@ -341,27 +485,167 @@ impl History {
 fn plan(doc: &Document, command: Command) -> Result<Change, HistoryError> {
     let change = match command {
         Command::ImportDocument(imported) => plan_import(doc, &imported)?,
+        Command::AddLayer { name, color } => {
+            let id = LayerId(doc.next_layer_id());
+            doc.next_layer_id()
+                .checked_add(1)
+                .ok_or(DocumentError::IdsExhausted("layer"))?;
+            Change::Insert {
+                layers: vec![(doc.layers().len(), Layer::new(id, name, color))],
+                shapes: Vec::new(),
+            }
+        }
+        Command::AddLayerWithMode { name, color, mode } => {
+            let id = LayerId(doc.next_layer_id());
+            doc.next_layer_id()
+                .checked_add(1)
+                .ok_or(DocumentError::IdsExhausted("layer"))?;
+            let mut layer = Layer::new(id, name, color);
+            layer.mode = mode;
+            Change::Insert {
+                layers: vec![(doc.layers().len(), layer)],
+                shapes: Vec::new(),
+            }
+        }
+        Command::AddLayerAndAssign {
+            name,
+            color,
+            mode,
+            ids,
+        } => {
+            let id = LayerId(doc.next_layer_id());
+            doc.next_layer_id()
+                .checked_add(1)
+                .ok_or(DocumentError::IdsExhausted("layer"))?;
+            let index = shape_index(doc);
+            let mut assignments = Vec::with_capacity(ids.len());
+            for shape_id in ids {
+                let from = lookup(doc, &index, shape_id)?.layer_id;
+                assignments.push((shape_id, from, id));
+            }
+            let mut layer = Layer::new(id, name, color);
+            layer.mode = mode;
+            Change::Batch(vec![
+                Change::Insert {
+                    layers: vec![(doc.layers().len(), layer)],
+                    shapes: Vec::new(),
+                },
+                Change::Assign(assignments),
+            ])
+        }
+        Command::RemoveEmptyLayers { ids } => {
+            let mut layers = Vec::with_capacity(ids.len());
+            for id in ids {
+                let index = doc.layer_index(id).ok_or(DocumentError::UnknownLayer(id))?;
+                let count = doc.shapes_in_layer(id).count();
+                if count > 0 {
+                    return Err(DocumentError::LayerInUse {
+                        layer: id,
+                        shapes: count,
+                    }
+                    .into());
+                }
+                layers.push((index, doc.layer(id).unwrap().clone()));
+            }
+            layers.sort_by_key(|(index, _)| *index);
+            Change::Remove {
+                layers,
+                shapes: Vec::new(),
+            }
+        }
+        Command::CreateShape {
+            kind,
+            transform,
+            layer,
+        } => plan_create_shape(doc, kind, transform, layer)?,
+        Command::SetShapeGeometry {
+            id,
+            kind,
+            transform,
+        } => {
+            let index = shape_index(doc);
+            let before = lookup(doc, &index, id)?;
+            ensure_unlocked(before)?;
+            Change::Geometry {
+                id,
+                before_kind: before.kind.clone(),
+                before_transform: before.transform,
+                after_kind: kind,
+                after_transform: transform,
+            }
+        }
+        Command::SetGroups { groups, .. } => {
+            validate_groups(doc, &groups)?;
+            Change::Groups {
+                before: doc.groups().to_vec(),
+                after: groups,
+            }
+        }
         Command::SetTransforms(items) => {
             let index = shape_index(doc);
             let mut planned = Vec::with_capacity(items.len());
             for (id, to) in items {
-                let from = lookup(doc, &index, id)?.transform;
+                let shape = lookup(doc, &index, id)?;
+                ensure_unlocked(shape)?;
+                let from = shape.transform;
                 planned.push((id, from, to));
             }
             Change::Transforms(planned)
         }
+        Command::SetShapesLocked { ids, locked } => {
+            let index = shape_index(doc);
+            let mut planned = Vec::with_capacity(ids.len());
+            for id in ids {
+                let shape = lookup(doc, &index, id)?;
+                planned.push((id, shape.locked, locked));
+            }
+            planned.sort_by_key(|(id, _, _)| *id);
+            planned.dedup_by_key(|(id, _, _)| *id);
+            Change::Locked(planned)
+        }
+        Command::SetDrawOrder(order) => {
+            let mut document = doc.clone();
+            document.set_draw_order(order.clone())?;
+            Change::DrawOrder {
+                before: doc.draw_order().to_vec(),
+                after: order,
+            }
+        }
+        Command::Batch { commands, .. } => {
+            let mut simulated = doc.clone();
+            let mut changes = Vec::with_capacity(commands.len());
+            for command in commands {
+                let change = plan(&simulated, command)?;
+                perform(&mut simulated, &change)?;
+                changes.push(change);
+            }
+            Change::Batch(changes)
+        }
         Command::DeleteShapes(ids) => {
             let index = shape_index(doc);
             let mut shapes = Vec::with_capacity(ids.len());
-            for id in ids {
-                let i = *index.get(&id).ok_or(DocumentError::UnknownShape(id))?;
+            for id in &ids {
+                let i = *index.get(id).ok_or(DocumentError::UnknownShape(*id))?;
+                ensure_unlocked(&doc.shapes()[i])?;
                 shapes.push((i, doc.shapes()[i].clone()));
             }
             shapes.sort_by_key(|(i, _)| *i);
             shapes.dedup_by_key(|(i, _)| *i);
-            Change::Remove {
+            let remove = Change::Remove {
                 layers: Vec::new(),
                 shapes,
+            };
+            let after_groups = groups_after_shape_deletion(doc, &ids);
+            if after_groups == doc.groups() {
+                remove
+            } else {
+                Change::Batch(vec![
+                    remove,
+                    Change::Groups {
+                        before: doc.groups().to_vec(),
+                        after: after_groups,
+                    },
+                ])
             }
         }
         Command::AssignShapes { ids, layer } => {
@@ -371,13 +655,42 @@ fn plan(doc: &Document, command: Command) -> Result<Change, HistoryError> {
             let index = shape_index(doc);
             let mut planned = Vec::with_capacity(ids.len());
             for id in ids {
-                let from = lookup(doc, &index, id)?.layer_id;
+                let shape = lookup(doc, &index, id)?;
+                ensure_unlocked(shape)?;
+                let from = shape.layer_id;
                 planned.push((id, from, layer));
             }
             Change::Assign(planned)
         }
         Command::SetLayerName { id, name } => edit_layer(doc, id, |l| l.name = name)?,
+        Command::SetLayerColor { id, color } => edit_layer(doc, id, |l| l.color = color)?,
         Command::SetLayerMode { id, mode } => edit_layer(doc, id, |l| l.mode = mode)?,
+        Command::SetLayerImageSettings { id, settings } => {
+            settings.validate().map_err(|error| {
+                HistoryError::Document(DocumentError::InvalidLayerSettings(error.to_string()))
+            })?;
+            edit_layer(doc, id, |l| l.image_settings = settings)?
+        }
+        Command::SetLayerFillSettings { id, settings } => {
+            settings.validate().map_err(|error| {
+                HistoryError::Document(DocumentError::InvalidLayerSettings(error))
+            })?;
+            edit_layer(doc, id, |l| l.fill_settings = settings)?
+        }
+        Command::SetLayerKerfOffset { id, offset_mm } => {
+            if !offset_mm.is_finite() || !(-10.0..=10.0).contains(&offset_mm) {
+                return Err(HistoryError::Document(DocumentError::InvalidLayerSettings(
+                    "kerf offset must be between -10 and 10 mm".into(),
+                )));
+            }
+            edit_layer(doc, id, |l| l.kerf_offset_mm = offset_mm)?
+        }
+        Command::SetLayerTabSettings { id, settings } => {
+            settings.validate().map_err(|error| {
+                HistoryError::Document(DocumentError::InvalidLayerSettings(error))
+            })?;
+            edit_layer(doc, id, |l| l.tab_settings = settings)?
+        }
         Command::SetLayerSpeed { id, speed } => edit_layer(doc, id, |l| l.speed_mm_min = speed)?,
         Command::SetLayerPower { id, power } => edit_layer(doc, id, |l| l.power_percent = power)?,
         Command::SetLayerPasses { id, passes } => edit_layer(doc, id, |l| l.passes = passes)?,
@@ -397,6 +710,47 @@ fn plan(doc: &Document, command: Command) -> Result<Change, HistoryError> {
     Ok(change)
 }
 
+fn plan_create_shape(
+    doc: &Document,
+    kind: ShapeKind,
+    transform: Transform,
+    requested_layer: Option<LayerId>,
+) -> Result<Change, HistoryError> {
+    let mut layers = Vec::new();
+    let layer_id = match requested_layer {
+        Some(id) if doc.layer(id).is_some() => id,
+        Some(id) => return Err(DocumentError::UnknownLayer(id).into()),
+        None => match doc.layers().first() {
+            Some(layer) => layer.id,
+            None => {
+                let id = LayerId(doc.next_layer_id());
+                doc.next_layer_id()
+                    .checked_add(1)
+                    .ok_or(DocumentError::IdsExhausted("layer"))?;
+                layers.push((doc.layers().len(), Layer::new(id, "Cut", [0, 0, 0])));
+                id
+            }
+        },
+    };
+    let id = ShapeId(doc.next_shape_id());
+    doc.next_shape_id()
+        .checked_add(1)
+        .ok_or(DocumentError::IdsExhausted("shape"))?;
+    Ok(Change::Insert {
+        layers,
+        shapes: vec![(
+            doc.shapes().len(),
+            Shape {
+                id,
+                kind,
+                transform,
+                layer_id,
+                locked: false,
+            },
+        )],
+    })
+}
+
 fn plan_import(doc: &Document, imported: &Document) -> Result<Change, HistoryError> {
     let mut next_layer = doc.next_layer_id();
     let mut next_shape = doc.next_shape_id();
@@ -404,7 +758,10 @@ fn plan_import(doc: &Document, imported: &Document) -> Result<Change, HistoryErr
     let mut target: HashMap<LayerId, LayerId> = HashMap::new();
 
     for layer in imported.layers() {
-        let same = |l: &Layer| l.color == layer.color && l.mode == layer.mode;
+        let same = |l: &Layer| {
+            l.color == layer.color
+                && matches!(l.mode, LayerMode::Image) == matches!(layer.mode, LayerMode::Image)
+        };
         let existing = doc
             .layers()
             .iter()
@@ -455,6 +812,106 @@ fn plan_import(doc: &Document, imported: &Document) -> Result<Change, HistoryErr
         layers: new_layers,
         shapes: new_shapes,
     })
+}
+
+fn validate_groups(doc: &Document, groups: &[Group]) -> Result<(), HistoryError> {
+    let by_id: HashMap<GroupId, &Group> = groups.iter().map(|group| (group.id, group)).collect();
+    if by_id.len() != groups.len() || groups.iter().any(|group| group.members.is_empty()) {
+        return Err(HistoryError::OutOfSync);
+    }
+    let shapes: HashSet<ShapeId> = doc.shapes().iter().map(|shape| shape.id).collect();
+    let mut member_shapes = HashSet::new();
+    let mut child_groups = HashSet::new();
+    for group in groups {
+        for member in &group.members {
+            match *member {
+                GroupMember::Shape(id) if shapes.contains(&id) => {
+                    if !member_shapes.insert(id) {
+                        return Err(HistoryError::OutOfSync);
+                    }
+                }
+                GroupMember::Group(id) if by_id.contains_key(&id) => {
+                    if !child_groups.insert(id) {
+                        return Err(HistoryError::OutOfSync);
+                    }
+                }
+                _ => return Err(HistoryError::OutOfSync),
+            }
+        }
+    }
+    fn visit(
+        id: GroupId,
+        by_id: &HashMap<GroupId, &Group>,
+        visiting: &mut HashSet<GroupId>,
+        visited: &mut HashSet<GroupId>,
+    ) -> bool {
+        if !visiting.insert(id) {
+            return false;
+        }
+        let Some(group) = by_id.get(&id) else {
+            return false;
+        };
+        for member in &group.members {
+            if let GroupMember::Group(child) = member
+                && !visit(*child, by_id, visiting, visited)
+            {
+                return false;
+            }
+        }
+        visiting.remove(&id);
+        visited.insert(id);
+        true
+    }
+    let roots: Vec<GroupId> = by_id
+        .keys()
+        .copied()
+        .filter(|id| !child_groups.contains(id))
+        .collect();
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    if roots
+        .iter()
+        .any(|id| !visit(*id, &by_id, &mut visiting, &mut visited))
+        || visited.len() != groups.len()
+    {
+        return Err(HistoryError::OutOfSync);
+    }
+    Ok(())
+}
+
+fn ensure_unlocked(shape: &Shape) -> Result<(), HistoryError> {
+    if shape.locked {
+        Err(DocumentError::LockedShape(shape.id).into())
+    } else {
+        Ok(())
+    }
+}
+
+fn groups_after_shape_deletion(doc: &Document, deleted: &[ShapeId]) -> Vec<Group> {
+    let deleted: HashSet<ShapeId> = deleted.iter().copied().collect();
+    let mut groups = doc.groups().to_vec();
+    for group in &mut groups {
+        group
+            .members
+            .retain(|member| !matches!(member, GroupMember::Shape(id) if deleted.contains(id)));
+    }
+    loop {
+        let empty: HashSet<GroupId> = groups
+            .iter()
+            .filter(|group| group.members.is_empty())
+            .map(|group| group.id)
+            .collect();
+        if empty.is_empty() {
+            break;
+        }
+        groups.retain(|group| !empty.contains(&group.id));
+        for group in &mut groups {
+            group
+                .members
+                .retain(|member| !matches!(member, GroupMember::Group(id) if empty.contains(id)));
+        }
+    }
+    groups
 }
 
 fn edit_layer(
@@ -544,6 +1001,21 @@ fn perform(doc: &mut Document, change: &Change) -> Result<(), HistoryError> {
                 }
             }
         }
+        Change::Locked(items) => {
+            let index = shape_index(doc);
+            let positions = matching(doc, &index, items, |shape, from| shape.locked == *from)?;
+            for (pos, (_, _, locked)) in positions.into_iter().zip(items) {
+                if let Some(shape) = doc.shape_at_mut(pos) {
+                    shape.locked = *locked;
+                }
+            }
+        }
+        Change::DrawOrder { before, after } => {
+            if doc.draw_order() != before {
+                return Err(HistoryError::OutOfSync);
+            }
+            doc.set_draw_order(after.clone())?;
+        }
         Change::Assign(items) => {
             if items.iter().any(|(_, _, to)| doc.layer(*to).is_none()) {
                 return Err(HistoryError::OutOfSync);
@@ -568,6 +1040,41 @@ fn perform(doc: &mut Document, change: &Change) -> Result<(), HistoryError> {
                 return Err(HistoryError::OutOfSync);
             }
             doc.move_layer(*id, *to)?;
+        }
+        Change::Geometry {
+            id,
+            before_kind,
+            before_transform,
+            after_kind,
+            after_transform,
+        } => {
+            let index = shape_index(doc);
+            let Some(&position) = index.get(id) else {
+                return Err(HistoryError::OutOfSync);
+            };
+            let Some(shape) = doc.shapes().get(position) else {
+                return Err(HistoryError::OutOfSync);
+            };
+            if shape.kind != *before_kind || shape.transform != *before_transform {
+                return Err(HistoryError::OutOfSync);
+            }
+            if let Some(shape) = doc.shape_at_mut(position) {
+                shape.kind = after_kind.clone();
+                shape.transform = *after_transform;
+            }
+        }
+        Change::Groups { before, after } => {
+            if doc.groups() != before {
+                return Err(HistoryError::OutOfSync);
+            }
+            doc.set_groups(after.clone());
+        }
+        Change::Batch(changes) => {
+            let mut next = doc.clone();
+            for change in changes {
+                perform(&mut next, change)?;
+            }
+            *doc = next;
         }
     }
     Ok(())
@@ -605,6 +1112,60 @@ mod tests {
 
     fn rect() -> ShapeKind {
         ShapeKind::Rect(RectShape::new(10.0, 5.0, 0.0).unwrap())
+    }
+
+    #[test]
+    fn create_shape_uses_existing_layer_and_is_undoable() {
+        let mut doc = Document::new();
+        let layer = doc.add_layer("Engrave", [20, 30, 40]).unwrap();
+        let mut history = History::new();
+        history
+            .apply(
+                &mut doc,
+                Command::CreateShape {
+                    kind: rect(),
+                    transform: Transform::translate(3.0, 4.0),
+                    layer: Some(layer),
+                },
+            )
+            .unwrap();
+        assert_eq!(doc.layers().len(), 1);
+        assert_eq!(doc.shapes().len(), 1);
+        assert_eq!(doc.shapes()[0].layer_id, layer);
+        assert_eq!(history.undo_label(), Some("Draw shape"));
+
+        history.undo(&mut doc).unwrap();
+        assert!(doc.shapes().is_empty());
+        assert_eq!(doc.layers().len(), 1);
+        history.redo(&mut doc).unwrap();
+        assert_eq!(doc.shapes().len(), 1);
+        assert_eq!(doc.shapes()[0].layer_id, layer);
+    }
+
+    #[test]
+    fn create_shape_adds_and_undoes_the_default_layer_together() {
+        let mut doc = Document::new();
+        let mut history = History::new();
+        history
+            .apply(
+                &mut doc,
+                Command::CreateShape {
+                    kind: rect(),
+                    transform: Transform::identity(),
+                    layer: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(doc.layers().len(), 1);
+        assert_eq!(doc.layers()[0].name, "Cut");
+        assert_eq!(doc.shapes().len(), 1);
+
+        history.undo(&mut doc).unwrap();
+        assert!(doc.layers().is_empty());
+        assert!(doc.shapes().is_empty());
+        history.redo(&mut doc).unwrap();
+        assert_eq!(doc.layers().len(), 1);
+        assert_eq!(doc.shapes().len(), 1);
     }
 
     /// Two layers (red, blue) with two shapes on red and one on blue.
@@ -698,13 +1259,13 @@ mod tests {
     }
 
     #[test]
-    fn import_reuses_layers_with_the_same_color_and_mode() {
+    fn import_reuses_same_color_vector_layers_across_modes() {
         let (mut doc, red, _, ids) = sample();
         let mut history = History::new();
         let incoming = imported(
             &[
                 ([255, 0, 0], LayerMode::Line), // joins Red
-                ([255, 0, 0], LayerMode::Fill), // same color, other mode: new
+                ([255, 0, 0], LayerMode::Fill), // same vector color: joins Red
                 ([0, 170, 0], LayerMode::Line), // new
             ],
             1,
@@ -713,12 +1274,12 @@ mod tests {
             .apply(&mut doc, Command::ImportDocument(incoming))
             .unwrap();
 
-        assert_eq!(doc.layers().len(), 4);
+        assert_eq!(doc.layers().len(), 3);
         assert_eq!(doc.shapes().len(), 6);
         let added = &doc.shapes()[3..];
         assert_eq!(added[0].layer_id, red);
-        assert_ne!(added[1].layer_id, red);
-        assert_eq!(doc.layer(added[1].layer_id).unwrap().mode, LayerMode::Fill);
+        assert_eq!(added[1].layer_id, red);
+        assert_eq!(doc.layer(added[1].layer_id).unwrap().mode, LayerMode::Line);
         assert_eq!(doc.layer(added[2].layer_id).unwrap().color, [0, 170, 0]);
         // Fresh IDs that do not collide with existing ones.
         for shape in added {

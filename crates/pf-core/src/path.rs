@@ -2,6 +2,7 @@ use std::f64::consts::{PI, TAU};
 
 use crate::geometry::{GeometryError, Point, Rect, Vec2};
 use crate::transform::Transform;
+use serde::{Deserialize, Serialize};
 
 /// Maximum gap (mm) between consecutive segment endpoints that still counts
 /// as connected. Larger than `EPS` to absorb float noise from importers and
@@ -13,7 +14,7 @@ const COEFF_TINY: f64 = 1e-12;
 
 /// One piece of a path. Every variant carries its own start point so it can
 /// be bounded, transformed, and flattened on its own.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Segment {
     Line {
         from: Point,
@@ -161,7 +162,7 @@ impl Segment {
 /// Invariants (checked by `SubPath::new`): at least one segment, all values
 /// finite, each segment starts within `CONTINUITY_TOL` of where the previous
 /// one ends, and a closed sub-path ends within `CONTINUITY_TOL` of its start.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubPath {
     segments: Vec<Segment>,
     closed: bool,
@@ -231,7 +232,7 @@ impl SubPath {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Path {
     subpaths: Vec<SubPath>,
 }

@@ -1,9 +1,26 @@
 use thiserror::Error;
 
 use crate::geometry::Rect;
-use crate::layer::{Layer, LayerId};
+use crate::layer::{Layer, LayerId, VectorFillGrouping};
 use crate::shape::{Shape, ShapeId, ShapeKind};
 use crate::transform::Transform;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct GroupId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GroupMember {
+    Shape(ShapeId),
+    Group(GroupId),
+}
+
+/// A named-in-memory collection of shapes and nested groups.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    pub id: GroupId,
+    pub members: Vec<GroupMember>,
+}
 
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum DocumentError {
@@ -11,27 +28,135 @@ pub enum DocumentError {
     UnknownLayer(LayerId),
     #[error("unknown shape {0:?}")]
     UnknownShape(ShapeId),
+    #[error("shape {0:?} is locked")]
+    LockedShape(ShapeId),
     #[error("layer {layer:?} still has {shapes} shape(s) assigned")]
     LayerInUse { layer: LayerId, shapes: usize },
     #[error("layer index {index} is out of range for {len} layer(s)")]
     IndexOutOfRange { index: usize, len: usize },
     #[error("no more {0} IDs are available in this document")]
     IdsExhausted(&'static str),
+    #[error("draw order must contain every shape exactly once")]
+    InvalidDrawOrder,
+    #[error("invalid layer settings: {0}")]
+    InvalidLayerSettings(String),
 }
 
 /// Invariants: every shape's `layer_id` names an existing layer, and IDs
 /// are unique and never reused within one document.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Document {
     layers: Vec<Layer>, // cut order: first is processed first
     shapes: Vec<Shape>, // insertion order
+    groups: Vec<Group>, // nested grouping tree, independent of layer assignment
+    #[serde(default)]
+    draw_order: Vec<ShapeId>, // first is behind; last is in front
     next_layer_id: u32,
     next_shape_id: u64,
+    next_group_id: u64,
 }
 
 impl Document {
     pub fn new() -> Document {
         Document::default()
+    }
+
+    /// Checks document invariants after decoding a project file.
+    pub fn validate(&self) -> Result<(), String> {
+        let layer_ids: std::collections::HashSet<_> = self.layers.iter().map(|l| l.id).collect();
+        if layer_ids.len() != self.layers.len() {
+            return Err("duplicate layer IDs".into());
+        }
+        for layer in &self.layers {
+            layer
+                .image_settings
+                .validate()
+                .map_err(|error| format!("layer {:?}: {error}", layer.id))?;
+            layer
+                .fill_settings
+                .validate()
+                .map_err(|error| format!("layer {:?}: {error}", layer.id))?;
+            layer
+                .tab_settings
+                .validate()
+                .map_err(|error| format!("layer {:?}: {error}", layer.id))?;
+            if !layer.kerf_offset_mm.is_finite() || !(-10.0..=10.0).contains(&layer.kerf_offset_mm)
+            {
+                return Err(format!(
+                    "layer {:?}: kerf offset must be between -10 and 10 mm",
+                    layer.id
+                ));
+            }
+        }
+        if self.layers.iter().any(|l| l.id.0 >= self.next_layer_id) {
+            return Err("layer ID counter is behind a saved layer".into());
+        }
+        let shape_ids: std::collections::HashSet<_> = self.shapes.iter().map(|s| s.id).collect();
+        if shape_ids.len() != self.shapes.len() {
+            return Err("duplicate shape IDs".into());
+        }
+        if self.shapes.iter().any(|s| !layer_ids.contains(&s.layer_id)) {
+            return Err("a shape refers to a missing layer".into());
+        }
+        if self.shapes.iter().any(|s| s.id.0 >= self.next_shape_id) {
+            return Err("shape ID counter is behind a saved shape".into());
+        }
+        let group_ids: std::collections::HashSet<_> = self.groups.iter().map(|g| g.id).collect();
+        if group_ids.len() != self.groups.len() {
+            return Err("duplicate group IDs".into());
+        }
+        if self.groups.iter().any(|g| g.id.0 >= self.next_group_id) {
+            return Err("group ID counter is behind a saved group".into());
+        }
+        for group in &self.groups {
+            for member in &group.members {
+                match *member {
+                    GroupMember::Shape(id) if !shape_ids.contains(&id) => {
+                        return Err("a group refers to a missing shape".into());
+                    }
+                    GroupMember::Group(id) if !group_ids.contains(&id) || id == group.id => {
+                        return Err("a group refers to a missing group or itself".into());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        fn visit(
+            doc: &Document,
+            id: GroupId,
+            visiting: &mut std::collections::HashSet<GroupId>,
+            visited: &mut std::collections::HashSet<GroupId>,
+        ) -> bool {
+            if visited.contains(&id) {
+                return true;
+            }
+            if !visiting.insert(id) {
+                return false;
+            }
+            if let Some(group) = doc.group(id) {
+                for child in group.members.iter().filter_map(|member| match member {
+                    GroupMember::Group(child) => Some(*child),
+                    GroupMember::Shape(_) => None,
+                }) {
+                    if !visit(doc, child, visiting, visited) {
+                        return false;
+                    }
+                }
+            }
+            visiting.remove(&id);
+            visited.insert(id);
+            true
+        }
+        let (mut visiting, mut visited) = (
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+        );
+        for group in &self.groups {
+            if !visit(self, group.id, &mut visiting, &mut visited) {
+                return Err("group nesting contains a cycle".into());
+            }
+        }
+        Ok(())
     }
 
     /// Layers in cut order.
@@ -110,12 +235,135 @@ impl Document {
         &self.shapes
     }
 
+    pub fn draw_order(&self) -> &[ShapeId] {
+        &self.draw_order
+    }
+
+    pub fn set_draw_order(&mut self, order: Vec<ShapeId>) -> Result<(), DocumentError> {
+        let mut expected: Vec<_> = self.shapes.iter().map(|shape| shape.id).collect();
+        expected.sort_unstable();
+        let mut actual = order.clone();
+        actual.sort_unstable();
+        if actual != expected {
+            return Err(DocumentError::InvalidDrawOrder);
+        }
+        self.draw_order = order;
+        Ok(())
+    }
+
+    pub fn normalize_draw_order(&mut self) {
+        let valid: std::collections::HashSet<_> =
+            self.shapes.iter().map(|shape| shape.id).collect();
+        let mut seen = std::collections::HashSet::new();
+        self.draw_order
+            .retain(|id| valid.contains(id) && seen.insert(*id));
+        for shape in &self.shapes {
+            if seen.insert(shape.id) {
+                self.draw_order.push(shape.id);
+            }
+        }
+    }
+
     pub fn shape(&self, id: ShapeId) -> Option<&Shape> {
         self.shapes.iter().find(|s| s.id == id)
     }
 
     pub fn shapes_in_layer(&self, layer_id: LayerId) -> impl Iterator<Item = &Shape> + '_ {
         self.shapes.iter().filter(move |s| s.layer_id == layer_id)
+    }
+
+    /// Shape sets that share a vector-fill hatch region, preserving layer
+    /// insertion order. Grouped mode keeps ungrouped shapes independent.
+    pub fn fill_shape_groups(
+        &self,
+        layer_id: LayerId,
+        grouping: VectorFillGrouping,
+    ) -> Vec<Vec<ShapeId>> {
+        let shapes: Vec<_> = self
+            .shapes_in_layer(layer_id)
+            .map(|shape| shape.id)
+            .collect();
+        match grouping {
+            VectorFillGrouping::AllAtOnce => {
+                if shapes.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![shapes]
+                }
+            }
+            VectorFillGrouping::Individual => shapes.into_iter().map(|id| vec![id]).collect(),
+            VectorFillGrouping::Grouped => {
+                let mut buckets: Vec<(Option<GroupId>, Vec<ShapeId>)> = Vec::new();
+                for shape_id in shapes {
+                    let group = self.root_group_for_shape(shape_id);
+                    if let Some(group) = group
+                        && let Some((_, members)) = buckets
+                            .iter_mut()
+                            .find(|(existing, _)| *existing == Some(group))
+                    {
+                        members.push(shape_id);
+                    } else if group.is_none() {
+                        buckets.push((None, vec![shape_id]));
+                    } else {
+                        buckets.push((group, vec![shape_id]));
+                    }
+                }
+                buckets.into_iter().map(|(_, members)| members).collect()
+            }
+        }
+    }
+
+    pub fn groups(&self) -> &[Group] {
+        &self.groups
+    }
+
+    pub fn group(&self, id: GroupId) -> Option<&Group> {
+        self.groups.iter().find(|group| group.id == id)
+    }
+
+    /// Returns true when the shape belongs to any group, nested or otherwise.
+    pub fn is_grouped_shape(&self, shape_id: ShapeId) -> bool {
+        self.groups.iter().any(|group| {
+            group.members.iter().any(|member| match member {
+                GroupMember::Shape(id) => *id == shape_id,
+                GroupMember::Group(id) => self.group_contains_shape(*id, shape_id),
+            })
+        })
+    }
+
+    /// Returns the outermost group containing a shape.
+    pub fn root_group_for_shape(&self, shape_id: ShapeId) -> Option<GroupId> {
+        let nested: std::collections::HashSet<GroupId> = self
+            .groups
+            .iter()
+            .flat_map(|group| group.members.iter())
+            .filter_map(|member| match member {
+                GroupMember::Group(id) => Some(*id),
+                GroupMember::Shape(_) => None,
+            })
+            .collect();
+        self.groups
+            .iter()
+            .filter(|group| !nested.contains(&group.id))
+            .find(|group| self.group_contains_shape(group.id, shape_id))
+            .map(|group| group.id)
+    }
+
+    /// Leaf shapes of a group, in its member order.
+    pub fn shapes_in_group(&self, group_id: GroupId) -> Vec<ShapeId> {
+        fn visit(document: &Document, id: GroupId, output: &mut Vec<ShapeId>) {
+            if let Some(group) = document.group(id) {
+                for member in &group.members {
+                    match *member {
+                        GroupMember::Shape(shape_id) => output.push(shape_id),
+                        GroupMember::Group(child) => visit(document, child, output),
+                    }
+                }
+            }
+        }
+        let mut output = Vec::new();
+        visit(self, group_id, &mut output);
+        output
     }
 
     pub fn add_shape(
@@ -135,7 +383,9 @@ impl Document {
             kind,
             transform,
             layer_id,
+            locked: false,
         });
+        self.draw_order.push(id);
         Ok(id)
     }
 
@@ -145,7 +395,10 @@ impl Document {
             .iter()
             .position(|s| s.id == id)
             .ok_or(DocumentError::UnknownShape(id))?;
-        Ok(self.shapes.remove(index))
+        let removed = self.shapes.remove(index);
+        self.draw_order.retain(|shape_id| *shape_id != id);
+        self.remove_shape_from_groups(id);
+        Ok(removed)
     }
 
     pub fn assign_shape(&mut self, id: ShapeId, layer_id: LayerId) -> Result<(), DocumentError> {
@@ -163,6 +416,11 @@ impl Document {
         Ok(())
     }
 
+    pub fn set_shape_locked(&mut self, id: ShapeId, locked: bool) -> Result<(), DocumentError> {
+        self.shape_mut(id)?.locked = locked;
+        Ok(())
+    }
+
     pub fn bounds(&self) -> Option<Rect> {
         self.shapes
             .iter()
@@ -171,13 +429,59 @@ impl Document {
     }
 
     /// The ID the next `add_layer` will issue.
-    pub(crate) fn next_layer_id(&self) -> u32 {
+    pub fn next_layer_id(&self) -> u32 {
         self.next_layer_id
     }
 
     /// The ID the next `add_shape` will issue.
-    pub(crate) fn next_shape_id(&self) -> u64 {
+    pub fn next_shape_id(&self) -> u64 {
         self.next_shape_id
+    }
+
+    pub fn next_group_id(&self) -> GroupId {
+        GroupId(self.next_group_id)
+    }
+
+    pub(crate) fn set_groups(&mut self, groups: Vec<Group>) {
+        self.next_group_id = groups
+            .iter()
+            .map(|group| group.id.0.saturating_add(1))
+            .fold(self.next_group_id, u64::max);
+        self.groups = groups;
+    }
+
+    fn remove_shape_from_groups(&mut self, shape_id: ShapeId) {
+        for group in &mut self.groups {
+            group
+                .members
+                .retain(|member| !matches!(member, GroupMember::Shape(id) if *id == shape_id));
+        }
+        loop {
+            let empty: std::collections::HashSet<GroupId> = self
+                .groups
+                .iter()
+                .filter(|group| group.members.is_empty())
+                .map(|group| group.id)
+                .collect();
+            if empty.is_empty() {
+                break;
+            }
+            self.groups.retain(|group| !empty.contains(&group.id));
+            for group in &mut self.groups {
+                group.members.retain(
+                    |member| !matches!(member, GroupMember::Group(id) if empty.contains(id)),
+                );
+            }
+        }
+    }
+
+    fn group_contains_shape(&self, group_id: GroupId, shape_id: ShapeId) -> bool {
+        self.group(group_id).is_some_and(|group| {
+            group.members.iter().any(|member| match *member {
+                GroupMember::Shape(id) => id == shape_id,
+                GroupMember::Group(id) => self.group_contains_shape(id, shape_id),
+            })
+        })
     }
 
     /// Restores a layer with its existing ID. The caller guarantees the ID
@@ -192,6 +496,9 @@ impl Document {
     /// is not in use, its layer exists and `index <= shapes.len()`.
     pub(crate) fn insert_shape(&mut self, index: usize, shape: Shape) {
         self.next_shape_id = self.next_shape_id.max(shape.id.0.saturating_add(1));
+        if !self.draw_order.contains(&shape.id) {
+            self.draw_order.push(shape.id);
+        }
         self.shapes.insert(index, shape);
     }
 
@@ -208,7 +515,9 @@ impl Document {
 
     /// The caller guarantees `index < shapes.len()`.
     pub(crate) fn remove_shape_at(&mut self, index: usize) -> Shape {
-        self.shapes.remove(index)
+        let shape = self.shapes.remove(index);
+        self.draw_order.retain(|id| *id != shape.id);
+        shape
     }
 
     fn require_layer(&self, id: LayerId) -> Result<(), DocumentError> {

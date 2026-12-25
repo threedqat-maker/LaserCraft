@@ -4,6 +4,7 @@
 //! only send the fixed `ReadOnlyRequest` commands through a connection.
 
 use std::io;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use serialport::{DataBits, FlowControl, Parity, SerialPortType, StopBits};
@@ -13,6 +14,7 @@ use crate::error::DeviceError;
 /// How long one `read` waits for data. Short, so the connection thread
 /// stays responsive to requests and closing.
 const READ_TIMEOUT: Duration = Duration::from_millis(20);
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const DEFAULT_BAUD: u32 = 115_200;
 
@@ -30,6 +32,22 @@ pub struct SerialSettings {
     /// DTR edge resets GRBL. Some USB boards only send data with DTR on.
     /// See `docs/hardware/dtr.md` for what each OS does on open.
     pub dtr: bool,
+}
+
+/// Host and TCP port for a GRBL controller reachable over a network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TcpSettings {
+    pub host: String,
+    pub port: u16,
+}
+
+impl TcpSettings {
+    pub fn new(host: impl Into<String>, port: u16) -> TcpSettings {
+        TcpSettings {
+            host: host.into(),
+            port,
+        }
+    }
 }
 
 impl SerialSettings {
@@ -121,6 +139,76 @@ impl Transport for SerialTransport {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.port.write_all(bytes)?;
         self.port.flush()
+    }
+}
+
+pub(crate) struct TcpTransport {
+    stream: TcpStream,
+}
+
+impl TcpTransport {
+    pub(crate) fn open(settings: &TcpSettings) -> Result<TcpTransport, DeviceError> {
+        let address = format!("{}:{}", settings.host, settings.port);
+        let socket = (settings.host.as_str(), settings.port)
+            .to_socket_addrs()
+            .map_err(|err| DeviceError::ConnectTcp {
+                address: address.clone(),
+                reason: err.to_string(),
+            })?
+            .next()
+            .ok_or_else(|| DeviceError::ConnectTcp {
+                address: address.clone(),
+                reason: "host did not resolve to an address".into(),
+            })?;
+        let stream = TcpStream::connect_timeout(&socket, TCP_CONNECT_TIMEOUT).map_err(|err| {
+            DeviceError::ConnectTcp {
+                address,
+                reason: err.to_string(),
+            }
+        })?;
+        stream
+            .set_read_timeout(Some(READ_TIMEOUT))
+            .map_err(|err| DeviceError::ConnectTcp {
+                address: format!("{}:{}", settings.host, settings.port),
+                reason: err.to_string(),
+            })?;
+        stream
+            .set_write_timeout(Some(TCP_CONNECT_TIMEOUT))
+            .map_err(|err| DeviceError::ConnectTcp {
+                address: format!("{}:{}", settings.host, settings.port),
+                reason: err.to_string(),
+            })?;
+        stream
+            .set_nodelay(true)
+            .map_err(|err| DeviceError::ConnectTcp {
+                address: format!("{}:{}", settings.host, settings.port),
+                reason: err.to_string(),
+            })?;
+        Ok(TcpTransport { stream })
+    }
+}
+
+impl Transport for TcpTransport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match std::io::Read::read(&mut self.stream, buf) {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Ok(0)
+            }
+            Ok(0) => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "TCP peer closed the connection",
+            )),
+            other => other,
+        }
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        std::io::Write::write_all(&mut self.stream, bytes)
     }
 }
 
