@@ -11,6 +11,8 @@ pub mod frame;
 pub mod options;
 pub mod order;
 pub mod preview;
+pub mod raster;
+mod tabs;
 pub mod toolpath;
 pub mod validate;
 
@@ -22,7 +24,8 @@ pub use estimate::{JobEstimate, estimate};
 pub use frame::{FRAME_SPEED_MM_MIN, frame, job_bounds};
 pub use options::{DEFAULT_FLATTEN_TOLERANCE, JobOptions, JobOrigin};
 pub use order::order_toolpaths;
-pub use preview::{JobPreview, preview};
+pub use preview::{JobPreview, preview, preview_with_rasters};
+pub use raster::{RasterScan, generate_raster};
 pub use toolpath::{Toolpath, plan_toolpaths};
 pub use validate::{validate, validate_template};
 
@@ -48,7 +51,7 @@ pub enum GcodeError {
     UnsupportedOrigin(Origin),
     #[error("custom {template} contains {ch:?}, which GRBL cannot safely receive")]
     InvalidTemplateChar { template: &'static str, ch: char },
-    #[error("nothing to output: no enabled line layer has any shapes")]
+    #[error("nothing to output: no enabled vector or image layer has any shapes")]
     NothingToOutput,
     #[error(
         "frame power {power}% is invalid: must be between 0 and the profile's frame power of {max}%"
@@ -56,6 +59,10 @@ pub enum GcodeError {
     InvalidFramePower { power: f64, max: f64 },
     #[error("the frame {bounds:?} is outside the work area")]
     FrameOutOfBounds { bounds: Rect },
+    #[error("raster settings or image bounds are invalid for layer {layer:?}")]
+    InvalidRasterScan { layer: LayerId },
+    #[error("raster processing failed: {0}")]
+    RasterProcessing(String),
     #[error(transparent)]
     Geometry(#[from] GeometryError),
 }
@@ -68,6 +75,52 @@ pub fn generate(
 ) -> Result<String, GcodeError> {
     let toolpaths = prepare_job(doc, profile, options)?;
     Ok(emit(&toolpaths, doc, profile, options))
+}
+
+/// G-code for enabled vector layers and prepared raster scans in layer order.
+/// The caller owns image decoding and dithering; this crate handles the
+/// mixed cut order and laser-safe emission.
+pub fn generate_with_rasters(
+    doc: &Document,
+    profile: &MachineProfile,
+    options: &JobOptions,
+    scans: &[RasterScan<'_>],
+) -> Result<String, GcodeError> {
+    if scans.is_empty() {
+        return generate(doc, profile, options);
+    }
+    validate_job_preamble(profile, options)?;
+    let planned = plan_toolpaths(doc, options.flatten_tolerance)?;
+    if planned.is_empty() && scans.is_empty() {
+        return Err(GcodeError::NothingToOutput);
+    }
+    let zero = options.origin.document_zero();
+    let placed = place(order_toolpaths(planned, zero), zero);
+    validate(&placed, profile)?;
+    for scan in scans {
+        raster::validate_scan(scan, profile)?;
+        if !doc.layers().iter().any(|layer| {
+            layer.id == scan.layer_id
+                && layer.mode == pf_core::LayerMode::Image
+                && layer.output_enabled
+        }) {
+            return Err(GcodeError::InvalidRasterScan {
+                layer: scan.layer_id,
+            });
+        }
+    }
+    if placed.is_empty() && scans.is_empty() {
+        return Err(GcodeError::NothingToOutput);
+    }
+    Ok(emit::emit_mixed(&placed, scans, doc, profile, options))
+}
+
+/// Validates one prepared raster scan without generating its G-code.
+pub fn validate_raster_scan(
+    scan: &RasterScan<'_>,
+    profile: &MachineProfile,
+) -> Result<(), GcodeError> {
+    raster::validate_scan(scan, profile)
 }
 
 /// Time estimate for the job `generate` would produce.
@@ -93,6 +146,32 @@ pub fn generate_frame(
     frame(bounds, profile, power_percent)
 }
 
+/// Frame bounds for a mixed vector/raster job, including the raster overscan.
+pub fn generate_frame_with_rasters(
+    doc: &Document,
+    profile: &MachineProfile,
+    options: &JobOptions,
+    power_percent: f64,
+    scans: &[RasterScan<'_>],
+) -> Result<String, GcodeError> {
+    if scans.is_empty() {
+        return generate_frame(doc, profile, options, power_percent);
+    }
+    validate_job_preamble(profile, options)?;
+    let planned = plan_toolpaths(doc, options.flatten_tolerance)?;
+    let zero = options.origin.document_zero();
+    let placed = place(order_toolpaths(planned, zero), zero);
+    validate(&placed, profile)?;
+    let mut bounds = job_bounds(&placed);
+    for scan in scans {
+        raster::validate_scan(scan, profile)?;
+        let machine_bounds = raster::scan_swept_bounds(scan, zero);
+        bounds = Some(bounds.map_or(machine_bounds, |current| current.union(&machine_bounds)));
+    }
+    let bounds = bounds.ok_or(GcodeError::NothingToOutput)?;
+    frame(bounds, profile, power_percent)
+}
+
 /// Toolpaths in machine coordinates and cut order, validated: exactly what
 /// `generate` writes. Use it to preview a job.
 pub fn prepare_job(
@@ -100,6 +179,18 @@ pub fn prepare_job(
     profile: &MachineProfile,
     options: &JobOptions,
 ) -> Result<Vec<Toolpath>, GcodeError> {
+    validate_job_preamble(profile, options)?;
+    let planned = plan_toolpaths(doc, options.flatten_tolerance)?;
+    if planned.is_empty() {
+        return Err(GcodeError::NothingToOutput);
+    }
+    let zero = options.origin.document_zero();
+    let placed = place(order_toolpaths(planned, zero), zero);
+    validate(&placed, profile)?;
+    Ok(placed)
+}
+
+fn validate_job_preamble(profile: &MachineProfile, options: &JobOptions) -> Result<(), GcodeError> {
     if profile.origin() != Origin::BottomLeft {
         return Err(GcodeError::UnsupportedOrigin(profile.origin()));
     }
@@ -109,14 +200,7 @@ pub fn prepare_job(
     if let Some(footer) = &options.footer {
         validate_template("footer", footer)?;
     }
-    let planned = plan_toolpaths(doc, options.flatten_tolerance)?;
-    if planned.is_empty() {
-        return Err(GcodeError::NothingToOutput);
-    }
-    let zero = options.origin.document_zero();
-    let placed = place(order_toolpaths(planned, zero), zero);
-    validate(&placed, profile)?;
-    Ok(placed)
+    Ok(())
 }
 
 /// Moves document coordinates so `zero` lands on machine (0, 0).

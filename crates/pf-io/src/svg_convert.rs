@@ -1,6 +1,7 @@
 //! usvg tree → plain `pf-core` data. The only module that uses usvg types.
 
 use pf_core::{GeometryError, LayerMode, Path, Point, Transform};
+use std::sync::{Arc, OnceLock};
 use usvg::roxmltree;
 use usvg::tiny_skia_path::PathSegment;
 
@@ -22,9 +23,26 @@ pub(crate) struct ConvertedPath {
     pub path: Path,
     pub color: [u8; 3],
     pub mode: LayerMode,
+    pub editable_text: Option<ConvertedText>,
+}
+
+pub(crate) struct ConvertedText {
+    pub text: String,
+    pub font_family: String,
+    pub font_size_px: f64,
+    pub bold: bool,
+    pub italic: bool,
 }
 
 pub(crate) fn convert(bytes: &[u8], dpi: f32) -> Result<ConvertedSvg, IoError> {
+    convert_with_text(bytes, dpi, false)
+}
+
+pub(crate) fn convert_with_text(
+    bytes: &[u8],
+    dpi: f32,
+    include_text: bool,
+) -> Result<ConvertedSvg, IoError> {
     let text = std::str::from_utf8(bytes).map_err(|_| {
         IoError::Parse(String::from(
             "the file is not UTF-8 text (compressed .svgz is not supported)",
@@ -37,19 +55,52 @@ pub(crate) fn convert(bytes: &[u8], dpi: f32) -> Result<ConvertedSvg, IoError> {
     let xml = roxmltree::Document::parse_with_options(text, xml_options)
         .map_err(|e| IoError::Parse(e.to_string()))?;
 
-    let options = usvg::Options {
+    let mut options = usvg::Options {
         dpi,
         image_href_resolver: no_image_loading(),
         ..usvg::Options::default()
     };
+    if include_text {
+        options.fontdb = system_font_database();
+    }
     let tree =
         usvg::Tree::from_xmltree(&xml, &options).map_err(|e| IoError::Parse(e.to_string()))?;
 
     // usvg drops <text> and <image> without a trace in this configuration,
     // so they are found in the XML instead.
-    let mut warnings = skipped_elements(&xml);
+    let mut warnings = skipped_elements(&xml, include_text);
+    let text_sources: std::collections::HashMap<String, (String, String, f64, bool, bool)> = xml
+        .descendants()
+        .filter(|node| node.is_element() && node.tag_name().name() == "text")
+        .filter_map(|node| {
+            let id = node.attribute("id")?.to_owned();
+            let value = node.text()?.to_owned();
+            let family = node
+                .attribute("font-family")
+                .unwrap_or("Arial")
+                .trim_matches(['\'', '"'])
+                .to_owned();
+            let size = node
+                .attribute("font-size")
+                .and_then(|v| v.trim_end_matches("px").parse().ok())
+                .unwrap_or(16.0);
+            let bold = node
+                .attribute("font-weight")
+                .is_some_and(|v| v == "bold" || v.parse::<u16>().is_ok_and(|weight| weight >= 600));
+            let italic = node
+                .attribute("font-style")
+                .is_some_and(|v| v == "italic" || v == "oblique");
+            Some((id, (value, family, size, bold, italic)))
+        })
+        .collect();
     let mut paths = Vec::new();
-    walk(tree.root(), &mut paths, &mut warnings);
+    walk(
+        tree.root(),
+        &mut paths,
+        &mut warnings,
+        include_text,
+        &text_sources,
+    );
 
     Ok(ConvertedSvg {
         height_px: f64::from(tree.size().height()),
@@ -57,6 +108,15 @@ pub(crate) fn convert(bytes: &[u8], dpi: f32) -> Result<ConvertedSvg, IoError> {
         paths,
         warnings,
     })
+}
+
+pub(crate) fn system_font_database() -> Arc<usvg::fontdb::Database> {
+    static DATABASE: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    Arc::clone(DATABASE.get_or_init(|| {
+        let mut database = usvg::fontdb::Database::new();
+        database.load_system_fonts();
+        Arc::new(database)
+    }))
 }
 
 /// Keeps the import pure: linked or embedded images are never loaded.
@@ -67,12 +127,13 @@ fn no_image_loading() -> usvg::ImageHrefResolver<'static> {
     }
 }
 
-fn skipped_elements(xml: &roxmltree::Document) -> Vec<ImportWarning> {
+fn skipped_elements(xml: &roxmltree::Document, include_text: bool) -> Vec<ImportWarning> {
     xml.descendants()
         .filter(|n| n.is_element() && n.tag_name().namespace() == Some(SVG_NS))
         .filter_map(|n| {
             let id = element_id(n.attribute("id").unwrap_or(""));
             match n.tag_name().name() {
+                "text" if include_text => None,
                 "text" => Some(ImportWarning::SkippedText { id }),
                 "image" => Some(ImportWarning::SkippedImage { id }),
                 _ => None,
@@ -96,7 +157,13 @@ fn is_physical_length(value: &str) -> bool {
     })
 }
 
-fn walk(group: &usvg::Group, paths: &mut Vec<ConvertedPath>, warnings: &mut Vec<ImportWarning>) {
+fn walk(
+    group: &usvg::Group,
+    paths: &mut Vec<ConvertedPath>,
+    warnings: &mut Vec<ImportWarning>,
+    include_text: bool,
+    text_sources: &std::collections::HashMap<String, (String, String, f64, bool, bool)>,
+) {
     for node in group.children() {
         match node {
             usvg::Node::Group(child) => {
@@ -110,11 +177,50 @@ fn walk(group: &usvg::Group, paths: &mut Vec<ConvertedPath>, warnings: &mut Vec<
                         id: element_id(child.id()),
                     });
                 }
-                walk(child, paths, warnings);
+                walk(child, paths, warnings, include_text, text_sources);
             }
             usvg::Node::Path(path) => convert_path(path, paths, warnings),
-            // Reported by `skipped_elements`.
-            usvg::Node::Image(_) | usvg::Node::Text(_) => {}
+            // Images remain unsupported; text outlines are traversed as paths.
+            usvg::Node::Image(_) => {}
+            usvg::Node::Text(text) if include_text => {
+                let mut flattened = Vec::new();
+                walk(
+                    text.flattened(),
+                    &mut flattened,
+                    warnings,
+                    include_text,
+                    text_sources,
+                );
+                if let Some((value, family, size, bold, italic)) = text_sources.get(text.id())
+                    && let Some(first) = flattened.first()
+                {
+                    let subpaths = flattened
+                        .iter()
+                        .flat_map(|item| item.path.subpaths().to_vec())
+                        .collect();
+                    let path = Path::new(subpaths);
+                    paths.push(ConvertedPath {
+                        path,
+                        color: first.color,
+                        mode: first.mode,
+                        editable_text: Some(ConvertedText {
+                            text: text
+                                .chunks()
+                                .iter()
+                                .map(|chunk| chunk.text())
+                                .collect::<String>(),
+                            font_family: family.clone(),
+                            font_size_px: *size,
+                            bold: *bold,
+                            italic: *italic,
+                        }),
+                    });
+                    let _ = value;
+                } else {
+                    paths.extend(flattened);
+                }
+            }
+            usvg::Node::Text(_) => {}
         }
     }
 }
@@ -157,6 +263,7 @@ fn convert_path(
             path: core,
             color,
             mode,
+            editable_text: None,
         }),
         Err(e) => warnings.push(ImportWarning::InvalidGeometry {
             id,

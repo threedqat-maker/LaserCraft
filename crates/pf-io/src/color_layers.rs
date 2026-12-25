@@ -1,10 +1,11 @@
 use pf_core::{Document, DocumentError, LayerId, LayerMode};
 
-/// Creates one layer per distinct (color, mode) pair, in the order the pairs
-/// are first seen, which also fixes the cut order.
+/// Creates one vector layer per distinct color, in the order colors first
+/// appear. The first path using a color supplies the layer's initial mode;
+/// later paths of that color join the same operation layer.
 #[derive(Debug, Default)]
 pub(crate) struct ColorLayers {
-    layers: Vec<([u8; 3], LayerMode, LayerId)>,
+    layers: Vec<([u8; 3], LayerId)>,
 }
 
 impl ColorLayers {
@@ -14,16 +15,13 @@ impl ColorLayers {
         color: [u8; 3],
         mode: LayerMode,
     ) -> Result<LayerId, DocumentError> {
-        let existing = self
-            .layers
-            .iter()
-            .find(|(c, m, _)| *c == color && *m == mode);
-        if let Some(&(_, _, id)) = existing {
+        let existing = self.layers.iter().find(|(c, _)| *c == color);
+        if let Some(&(_, id)) = existing {
             return Ok(id);
         }
         let id = doc.add_layer(layer_name(color, mode), color)?;
         doc.update_layer(id, |layer| layer.mode = mode)?;
-        self.layers.push((color, mode, id));
+        self.layers.push((color, id));
         Ok(id)
     }
 }
@@ -43,14 +41,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn same_color_and_mode_reuses_the_layer() {
+    fn same_color_reuses_the_vector_layer_across_source_modes() {
         let mut doc = Document::new();
         let mut layers = ColorLayers::default();
         let a = layers
             .layer_for(&mut doc, [255, 0, 0], LayerMode::Line)
             .unwrap();
         let b = layers
-            .layer_for(&mut doc, [255, 0, 0], LayerMode::Line)
+            .layer_for(&mut doc, [255, 0, 0], LayerMode::Fill)
             .unwrap();
         assert_eq!(a, b);
         assert_eq!(doc.layers().len(), 1);
@@ -70,11 +68,12 @@ mod tests {
             .layer_for(&mut doc, [0, 0, 255], LayerMode::Fill)
             .unwrap();
         let ids: Vec<LayerId> = doc.layers().iter().map(|l| l.id).collect();
-        assert_eq!(ids, vec![blue, red, blue_fill]);
+        assert_eq!(ids, vec![blue, red]);
 
         let names: Vec<&str> = doc.layers().iter().map(|l| l.name.as_str()).collect();
-        assert_eq!(names, vec!["#0000FF", "#FF0000", "#0000FF fill"]);
-        assert_eq!(doc.layer(blue_fill).unwrap().mode, LayerMode::Fill);
+        assert_eq!(names, vec!["#0000FF", "#FF0000"]);
+        assert_eq!(blue_fill, blue);
+        assert_eq!(doc.layer(blue).unwrap().mode, LayerMode::Line);
         assert_eq!(doc.layer(red).unwrap().color, [255, 0, 0]);
     }
 

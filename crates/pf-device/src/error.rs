@@ -6,6 +6,8 @@ pub enum DeviceError {
     ListPorts(String),
     #[error("could not open {port}: {reason}")]
     Open { port: String, reason: String },
+    #[error("could not connect to {address}: {reason}")]
+    ConnectTcp { address: String, reason: String },
     #[error("could not start the connection thread: {0}")]
     Thread(String),
 }

@@ -1,4 +1,9 @@
-use pf_core::{Document, GeometryError, LayerId, LayerMode, Point, PowerMode, flatten_path};
+use geo::algorithm::bool_ops::{BooleanOps, FillRule as GeoFillRule, OpType};
+use geo::{Buffer, Contains, Coord, LineString, MultiPolygon, Polygon};
+use pf_core::{
+    Document, GeometryError, LayerId, LayerMode, Point, PowerMode, ShapeKind, TabSettings,
+    flatten_path, hatch_contours,
+};
 
 /// One continuous laser-on polyline with the settings of its layer.
 #[derive(Debug, Clone, PartialEq)]
@@ -11,6 +16,7 @@ pub struct Toolpath {
     pub power: f64, // % of the machine maximum
     pub passes: u32,
     pub power_mode: PowerMode,
+    pub tabs: TabSettings,
 }
 
 impl Toolpath {
@@ -19,16 +25,74 @@ impl Toolpath {
     }
 }
 
-/// Toolpaths for every enabled line layer, grouped by layer in cut order and
-/// in shape insertion order within a layer.
+/// Toolpaths for enabled Line and Fill layers, grouped by layer in cut order.
 pub fn plan_toolpaths(doc: &Document, tolerance: f64) -> Result<Vec<Toolpath>, GeometryError> {
     let mut toolpaths = Vec::new();
     for layer in doc.layers() {
-        if layer.mode != LayerMode::Line || !layer.output_enabled || layer.passes == 0 {
+        if !matches!(layer.mode, LayerMode::Line | LayerMode::Fill)
+            || !layer.output_enabled
+            || layer.passes == 0
+        {
             continue;
         }
-        for shape in doc.shapes_in_layer(layer.id) {
-            for polyline in flatten_path(&shape.world_path(), tolerance)? {
+        if layer.mode == LayerMode::Fill {
+            for shape_ids in doc.fill_shape_groups(layer.id, layer.fill_settings.grouping) {
+                let mut contours = Vec::new();
+                for shape_id in shape_ids {
+                    let Some(shape) = doc.shape(shape_id) else {
+                        continue;
+                    };
+                    if matches!(shape.kind, ShapeKind::Image(_)) {
+                        continue;
+                    }
+                    contours.extend(flatten_path(&shape.world_path(), tolerance)?);
+                }
+                for hatch in hatch_contours(&contours, layer.fill_settings)? {
+                    if hatch.points.len() < 2 {
+                        continue;
+                    }
+                    toolpaths.push(Toolpath {
+                        layer_id: layer.id,
+                        points: hatch.points,
+                        closed: false,
+                        speed: layer.speed_mm_min,
+                        power: layer.power_percent,
+                        passes: layer.passes,
+                        power_mode: layer.power_mode,
+                        tabs: TabSettings::default(),
+                    });
+                }
+            }
+            continue;
+        }
+        let shapes: Vec<_> = doc
+            .shapes_in_layer(layer.id)
+            .filter(|shape| !matches!(shape.kind, ShapeKind::Image(_)))
+            .map(|shape| flatten_path(&shape.world_path(), tolerance))
+            .collect::<Result<_, _>>()?;
+        let regions: Vec<_> = shapes
+            .iter()
+            .map(|paths| closed_contours_region(paths))
+            .collect();
+        for (index, mut paths) in shapes.into_iter().enumerate() {
+            if layer.kerf_offset_mm != 0.0 {
+                let nesting_depth = regions
+                    .iter()
+                    .enumerate()
+                    .filter(|(other_index, other)| {
+                        *other_index != index
+                            && !regions[index].0.is_empty()
+                            && other.contains(&regions[index])
+                    })
+                    .count();
+                let distance = if nesting_depth % 2 == 1 {
+                    -layer.kerf_offset_mm
+                } else {
+                    layer.kerf_offset_mm
+                };
+                paths = offset_closed_contours(&paths, distance);
+            }
+            for polyline in paths {
                 if polyline.points.len() < 2 {
                     continue;
                 }
@@ -40,11 +104,63 @@ pub fn plan_toolpaths(doc: &Document, tolerance: f64) -> Result<Vec<Toolpath>, G
                     power: layer.power_percent,
                     passes: layer.passes,
                     power_mode: layer.power_mode,
+                    tabs: layer.tab_settings,
                 });
             }
         }
     }
     Ok(toolpaths)
+}
+
+fn closed_contours_region(paths: &[pf_core::Polyline]) -> MultiPolygon<f64> {
+    let polygons = paths
+        .iter()
+        .filter(|path| path.closed && path.points.len() >= 4)
+        .map(|path| {
+            Polygon::new(
+                LineString::new(
+                    path.points
+                        .iter()
+                        .map(|point| Coord {
+                            x: point.x,
+                            y: point.y,
+                        })
+                        .collect(),
+                ),
+                Vec::new(),
+            )
+        })
+        .collect();
+    MultiPolygon(polygons).boolean_op_with_fill_rule(
+        &MultiPolygon(Vec::new()),
+        OpType::Union,
+        GeoFillRule::EvenOdd,
+    )
+}
+
+fn offset_closed_contours(paths: &[pf_core::Polyline], distance: f64) -> Vec<pf_core::Polyline> {
+    let closed: Vec<_> = paths.iter().filter(|path| path.closed).cloned().collect();
+    let open: Vec<_> = paths.iter().filter(|path| !path.closed).cloned().collect();
+    if closed.is_empty() {
+        return open;
+    }
+    let region = closed_contours_region(&closed).buffer(distance);
+    let mut output = open;
+    for polygon in &region.0 {
+        for ring in std::iter::once(polygon.exterior()).chain(polygon.interiors()) {
+            let points: Vec<Point> = ring
+                .coords()
+                .map(|coord| Point::new(coord.x, coord.y))
+                .collect();
+            if points.len() >= 4 {
+                output.push(pf_core::Polyline {
+                    points,
+                    closed: true,
+                });
+            }
+        }
+    }
+    output
 }
 
 #[cfg(test)]
@@ -100,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_non_line_disabled_and_zero_pass_layers() {
+    fn outputs_fill_and_skips_disabled_or_zero_pass_layers() {
         let mut doc = Document::new();
         let fill = doc.add_layer("Fill", [0, 0, 0]).unwrap();
         let off = doc.add_layer("Off", [0, 0, 0]).unwrap();
@@ -113,7 +229,9 @@ mod tests {
             doc.add_shape(rect(5.0, 5.0), Transform::IDENTITY, layer)
                 .unwrap();
         }
-        assert!(plan_toolpaths(&doc, 0.01).unwrap().is_empty());
+        let toolpaths = plan_toolpaths(&doc, 0.01).unwrap();
+        assert!(!toolpaths.is_empty());
+        assert!(toolpaths.iter().all(|toolpath| toolpath.layer_id == fill));
     }
 
     #[test]

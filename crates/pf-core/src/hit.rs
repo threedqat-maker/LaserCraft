@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use crate::document::Document;
 use crate::flatten::{Polyline, flatten_path};
 use crate::geometry::{Point, Rect, distance_to_segment};
-use crate::shape::{Shape, ShapeId};
+use crate::shape::{Shape, ShapeId, ShapeKind};
 
 /// Chord tolerance for hit testing (mm). Matches the default output
 /// tolerance, so picking follows what gets cut.
@@ -35,10 +35,13 @@ pub fn pick_shape(doc: &Document, point: Point, tolerance_mm: f64) -> Option<Sha
             s.bounds()
                 .is_some_and(|b| b.inflate(tolerance_mm).contains_point(point))
         })
-        .find(|s| {
-            outline(s).iter().any(|polyline| {
+        .find(|s| match &s.kind {
+            ShapeKind::Image(_) => s
+                .bounds()
+                .is_some_and(|bounds| bounds.contains_point(point)),
+            _ => outline(s).iter().any(|polyline| {
                 polyline_distance(polyline, point).is_some_and(|d| d <= tolerance_mm)
-            })
+            }),
         })
         .map(|s| s.id)
 }

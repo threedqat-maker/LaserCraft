@@ -2,7 +2,10 @@ use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
 use egui::emath::Numeric;
-use pf_core::{Command, Layer, LayerId, LayerMode, MachineProfile, PowerMode};
+use pf_core::{
+    Command, DitherMode, FillGrouping, FillRule, Layer, LayerId, LayerMode, MachineProfile,
+    PowerMode, VectorFillGrouping,
+};
 
 use crate::actions;
 use crate::state::AppState;
@@ -21,6 +24,7 @@ enum Edit {
     /// The gesture ended; the next change starts a new undo step.
     Seal,
     Select(LayerId),
+    OpenLayerControl(LayerId),
     AssignSelection(LayerId),
 }
 
@@ -44,15 +48,473 @@ pub fn show_layers(ui: &mut egui::Ui, state: &mut AppState) {
         return;
     };
     let mut edits = Vec::new();
+    ui.weak("Double-click a layer to edit its full settings.");
     layer_table(ui, state, current, &mut edits);
     ui.separator();
-    if let Some(layer) = state.document.layer(current) {
-        let has_selection = !state.selection.is_empty();
-        layer_editor(ui, layer, &state.profile, has_selection, &mut edits);
+    if !state.selection.is_empty() {
+        ui.add_enabled_ui(true, |ui| {
+            if ui.button("Move selection to current layer").clicked() {
+                edits.push(Edit::AssignSelection(current));
+            }
+        });
     }
     for edit in edits {
         run(state, edit);
     }
+}
+
+/// Opens the detailed LightBurn-style layer editor in a separate window.
+pub fn show_layer_control_dialog(ctx: &egui::Context, state: &mut AppState) {
+    let Some(id) = state.layer_control_dialog else {
+        return;
+    };
+    let Some(layer) = state.document.layer(id).cloned() else {
+        state.layer_control_dialog = None;
+        return;
+    };
+    let mut open = true;
+    let mut edits = Vec::new();
+    let has_selection = !state.selection.is_empty();
+    egui::Window::new("Layer Settings")
+        .default_width(560.0)
+        .default_height(620.0)
+        .min_width(420.0)
+        .resizable(true)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.heading(&layer.name);
+            ui.horizontal(|ui| {
+                ui.label("Layer color");
+                let mut color = layer.color;
+                if egui::color_picker::color_edit_button_srgb(ui, &mut color).changed() {
+                    edits.push(Edit::Apply(Command::SetLayerColor { id, color }));
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                layer_editor(ui, &layer, &state.profile, has_selection, &mut edits);
+                if layer.mode == LayerMode::Image {
+                    raster_editor(ui, &layer, &mut edits);
+                }
+                if layer.mode == LayerMode::Fill {
+                    fill_editor(ui, &layer, &mut edits);
+                }
+            });
+        });
+    for edit in edits {
+        run(state, edit);
+    }
+    if !open {
+        state.layer_control_dialog = None;
+    }
+}
+
+fn raster_editor(ui: &mut egui::Ui, layer: &Layer, edits: &mut Vec<Edit>) {
+    if layer.mode != LayerMode::Image {
+        return;
+    }
+
+    let mut settings = layer.image_settings;
+    let mut changed = false;
+    let mut dragging = false;
+    let mut drag_stopped = false;
+    ui.separator();
+    ui.heading("Image engraving");
+    egui::Grid::new("raster_settings")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Dither");
+            egui::ComboBox::from_id_salt("raster_dither")
+                .selected_text(dither_name(settings.dither))
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        DitherMode::Threshold,
+                        DitherMode::Bayer4x4,
+                        DitherMode::Atkinson,
+                        DitherMode::FloydSteinberg,
+                        DitherMode::Stucki,
+                        DitherMode::JarvisJudiceNinke,
+                        DitherMode::Newsprint,
+                        DitherMode::Halftone,
+                        DitherMode::Sketch,
+                        DitherMode::Grayscale,
+                    ] {
+                        if ui
+                            .selectable_value(&mut settings.dither, mode, dither_name(mode))
+                            .clicked()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Line interval");
+            ui.add_enabled_ui(!settings.pass_through, |ui| {
+                changed |= raster_value(
+                    ui,
+                    &mut settings.interval_mm,
+                    0.02..=2.0,
+                    0.01,
+                    " mm",
+                    &mut dragging,
+                    &mut drag_stopped,
+                );
+            });
+            ui.end_row();
+
+            ui.label("Resolution");
+            let mut dpi = 25.4 / settings.interval_mm;
+            let dpi_response = ui.add_enabled(
+                !settings.pass_through,
+                egui::DragValue::new(&mut dpi)
+                    .range(12.7..=1270.0)
+                    .speed(1.0)
+                    .suffix(" DPI"),
+            );
+            if dpi_response.changed() {
+                settings.interval_mm = (25.4 / dpi).clamp(0.02, 2.0);
+                changed = true;
+                dragging |= dpi_response.dragged();
+                drag_stopped |= dpi_response.drag_stopped();
+            }
+            ui.end_row();
+
+            ui.label("Scan angle");
+            changed |= raster_value(
+                ui,
+                &mut settings.scan_angle_deg,
+                -180.0..=180.0,
+                0.5,
+                "°",
+                &mut dragging,
+                &mut drag_stopped,
+            );
+            ui.end_row();
+
+            if settings.dither == DitherMode::Threshold {
+                ui.label("Threshold");
+                changed |= raster_u8(
+                    ui,
+                    &mut settings.threshold,
+                    &mut dragging,
+                    &mut drag_stopped,
+                );
+                ui.end_row();
+            }
+
+            if settings.dither == DitherMode::Halftone {
+                ui.label("Cells per inch");
+                changed |= raster_value(
+                    ui,
+                    &mut settings.cells_per_inch,
+                    1.0..=1000.0,
+                    0.5,
+                    "",
+                    &mut dragging,
+                    &mut drag_stopped,
+                );
+                ui.end_row();
+                ui.label("Halftone angle");
+                changed |= raster_value(
+                    ui,
+                    &mut settings.halftone_angle_deg,
+                    -180.0..=180.0,
+                    0.5,
+                    "°",
+                    &mut dragging,
+                    &mut drag_stopped,
+                );
+                ui.end_row();
+            }
+
+            ui.label("Brightness");
+            changed |= raster_value(
+                ui,
+                &mut settings.brightness,
+                -1.0..=1.0,
+                0.01,
+                "",
+                &mut dragging,
+                &mut drag_stopped,
+            );
+            ui.end_row();
+            ui.label("Contrast");
+            changed |= raster_value(
+                ui,
+                &mut settings.contrast,
+                -100.0..=100.0,
+                1.0,
+                "",
+                &mut dragging,
+                &mut drag_stopped,
+            );
+            ui.end_row();
+            ui.label("Gamma");
+            changed |= raster_value(
+                ui,
+                &mut settings.gamma,
+                0.1..=4.0,
+                0.05,
+                "",
+                &mut dragging,
+                &mut drag_stopped,
+            );
+            ui.end_row();
+            ui.label("Enhance radius");
+            changed |= raster_value(
+                ui,
+                &mut settings.enhance_radius,
+                0.0..=20.0,
+                0.25,
+                " px",
+                &mut dragging,
+                &mut drag_stopped,
+            );
+            ui.end_row();
+            ui.label("Enhance amount");
+            changed |= raster_value(
+                ui,
+                &mut settings.enhance_amount,
+                0.0..=5.0,
+                0.05,
+                "",
+                &mut dragging,
+                &mut drag_stopped,
+            );
+            ui.end_row();
+            ui.label("");
+            changed |= ui
+                .checkbox(&mut settings.invert, "Invert engraving")
+                .changed();
+            ui.end_row();
+
+            ui.label("Bidirectional scan");
+            changed |= ui
+                .checkbox(&mut settings.bidirectional, "Alternate row direction")
+                .changed();
+            ui.end_row();
+            ui.label("Overscan");
+            changed |= raster_value(
+                ui,
+                &mut settings.overscan_percent,
+                0.0..=50.0,
+                0.1,
+                "% speed",
+                &mut dragging,
+                &mut drag_stopped,
+            );
+            ui.end_row();
+            ui.label("Pass-through");
+            changed |= ui
+                .checkbox(&mut settings.pass_through, "Use source pixels directly")
+                .changed();
+            ui.end_row();
+            if settings.dither == DitherMode::Threshold {
+                ui.label("Ramp length");
+                changed |= raster_value(
+                    ui,
+                    &mut settings.ramp_length_mm,
+                    0.0..=20.0,
+                    0.1,
+                    " mm",
+                    &mut dragging,
+                    &mut drag_stopped,
+                );
+                ui.end_row();
+            }
+            ui.label("Fill grouping");
+            egui::ComboBox::from_id_salt("raster_fill_grouping")
+                .selected_text(fill_grouping_name(settings.fill_grouping))
+                .show_ui(ui, |ui| {
+                    for grouping in [
+                        FillGrouping::AllAtOnce,
+                        FillGrouping::Grouped,
+                        FillGrouping::Individual,
+                    ] {
+                        if ui
+                            .selectable_value(
+                                &mut settings.fill_grouping,
+                                grouping,
+                                fill_grouping_name(grouping),
+                            )
+                            .clicked()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+            ui.end_row();
+            ui.label("Dot width correction");
+            changed |= raster_value(
+                ui,
+                &mut settings.dot_width_correction_mm,
+                0.0..=settings.interval_mm.min(2.0),
+                0.01,
+                " mm",
+                &mut dragging,
+                &mut drag_stopped,
+            );
+            ui.end_row();
+            ui.label("");
+            changed |= ui
+                .checkbox(&mut settings.skip_blank_runs, "Skip blank runs")
+                .changed();
+            ui.end_row();
+        });
+    ui.weak(if settings.pass_through {
+        "Pass-through engraves the image's stored pixels at native resolution; interval and DPI are ignored."
+    } else {
+        "These image-processing settings apply to every image on this layer."
+    });
+    ui.weak(dither_description(settings.dither));
+    paint_dither_sample(
+        ui,
+        settings.dither,
+        settings.cells_per_inch,
+        settings.halftone_angle_deg,
+    );
+
+    if changed {
+        if let Err(error) = settings.validate() {
+            ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+            return;
+        }
+        let command = Command::SetLayerImageSettings {
+            id: layer.id,
+            settings,
+        };
+        edits.push(if dragging {
+            Edit::Merge(command)
+        } else {
+            Edit::Apply(command)
+        });
+    }
+    if drag_stopped {
+        edits.push(Edit::Seal);
+    }
+}
+
+fn fill_grouping_name(grouping: FillGrouping) -> &'static str {
+    match grouping {
+        FillGrouping::AllAtOnce => "All images at once",
+        FillGrouping::Grouped => "Grouped images",
+        FillGrouping::Individual => "Each image individually",
+    }
+}
+
+fn raster_value(
+    ui: &mut egui::Ui,
+    value: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    speed: f64,
+    suffix: &str,
+    dragging: &mut bool,
+    drag_stopped: &mut bool,
+) -> bool {
+    let response = ui.add(
+        egui::DragValue::new(value)
+            .range(range)
+            .speed(speed)
+            .suffix(suffix),
+    );
+    *dragging |= response.dragged();
+    *drag_stopped |= response.drag_stopped();
+    response.changed()
+}
+
+fn raster_u8(
+    ui: &mut egui::Ui,
+    value: &mut u8,
+    dragging: &mut bool,
+    drag_stopped: &mut bool,
+) -> bool {
+    let response = ui.add(egui::DragValue::new(value).range(0..=255));
+    *dragging |= response.dragged();
+    *drag_stopped |= response.drag_stopped();
+    response.changed()
+}
+
+pub(crate) fn dither_name(mode: DitherMode) -> &'static str {
+    match mode {
+        DitherMode::Threshold => "Threshold",
+        DitherMode::Bayer4x4 => "Ordered",
+        DitherMode::Atkinson => "Atkinson",
+        DitherMode::FloydSteinberg => "Dither",
+        DitherMode::Stucki => "Stucki",
+        DitherMode::JarvisJudiceNinke => "Jarvis",
+        DitherMode::Newsprint => "Newsprint",
+        DitherMode::Halftone => "Halftone",
+        DitherMode::Sketch => "Sketch",
+        DitherMode::Grayscale => "Grayscale",
+    }
+}
+
+pub(crate) fn dither_description(mode: DitherMode) -> &'static str {
+    match mode {
+        DitherMode::Threshold => "Two-tone output for artwork that is already black and white.",
+        DitherMode::Bayer4x4 => "Ordered dots form a regular grid; useful for flat artwork.",
+        DitherMode::Atkinson => "Retains detail in shaded images, with reduced detail in extremes.",
+        DitherMode::FloydSteinberg => {
+            "Dithered diffusion gives smooth photo shading without a regular pattern."
+        }
+        DitherMode::Stucki => "Smooth photo shading with faster processing than Jarvis.",
+        DitherMode::JarvisJudiceNinke => "High quality photo shading with smooth midtones.",
+        DitherMode::Newsprint => "A fixed-angle grid of dots imitates printed newsprint.",
+        DitherMode::Halftone => "A rotated dot grid; cell density and angle are adjustable.",
+        DitherMode::Sketch => {
+            "High-pass edge mode emphasizes boundaries in drawings and handwriting."
+        }
+        DitherMode::Grayscale => "Varies laser power continuously to engrave tonal detail.",
+    }
+}
+
+pub(crate) fn paint_dither_sample(
+    ui: &mut egui::Ui,
+    mode: DitherMode,
+    cells_per_inch: f64,
+    angle: f64,
+) {
+    let width = 48_u32;
+    let height = 12_u32;
+    let source_pixels: Vec<_> = (0..height)
+        .flat_map(|_| (0..width).map(|x| ((x * 255) / (width - 1)) as u8))
+        .collect();
+    let Ok(source) = pf_core::GrayImage::new(width, height, source_pixels) else {
+        return;
+    };
+    let sample = pf_core::prepare_for_engraving(
+        &source,
+        f64::from(width),
+        f64::from(height),
+        pf_core::RasterSettings {
+            dither: mode,
+            interval_mm: 1.0,
+            cells_per_inch: cells_per_inch.clamp(1.0, 40.0),
+            halftone_angle_deg: angle,
+            ..Default::default()
+        },
+    )
+    .ok();
+    let Some(sample) = sample else { return };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(192.0, 48.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let cell = egui::vec2(rect.width() / width as f32, rect.height() / height as f32);
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let value = sample.pixels()[y * width as usize + x];
+            let color = egui::Color32::from_gray(value);
+            let min = rect.min + egui::vec2(x as f32 * cell.x, y as f32 * cell.y);
+            painter.rect_filled(egui::Rect::from_min_size(min, cell), 0.0, color);
+        }
+    }
+    painter.rect_stroke(
+        rect,
+        0.0,
+        ui.visuals().widgets.noninteractive.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
 }
 
 /// The layer shown in the editor: the chosen one if it still exists,
@@ -72,55 +534,64 @@ fn layer_table(ui: &mut egui::Ui, state: &AppState, current: LayerId, edits: &mu
     }
     let layers = state.document.layers();
     let last = layers.len().saturating_sub(1);
-
-    egui::Grid::new("layer_table")
-        .num_columns(6)
-        .striped(true)
-        .show(ui, |ui| {
-            for (index, layer) in layers.iter().enumerate() {
-                swatch(ui, layer.color);
-                let label = format!(
-                    "{} ({})",
-                    layer.name,
-                    counts.get(&layer.id).copied().unwrap_or(0)
-                );
-                if ui.selectable_label(layer.id == current, label).clicked() {
-                    edits.push(Edit::Select(layer.id));
-                }
-                ui.label(mode_name(layer.mode));
-                ui.label(settings_summary(layer));
-
-                let mut output = layer.output_enabled;
-                if ui
-                    .checkbox(&mut output, "")
-                    .on_hover_text("Include this layer in the output")
-                    .changed()
-                {
-                    edits.push(Edit::Apply(Command::SetLayerOutput {
-                        id: layer.id,
-                        enabled: output,
-                    }));
-                }
-
+    for (index, layer) in layers.iter().enumerate() {
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::symmetric(6, 4))
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let up = ui.add_enabled(index > 0, egui::Button::new("▲").small());
-                    if up.on_hover_text("Cut earlier").clicked() {
-                        edits.push(Edit::Apply(Command::MoveLayer {
-                            id: layer.id,
-                            to: index - 1,
-                        }));
-                    }
-                    let down = ui.add_enabled(index < last, egui::Button::new("▼").small());
-                    if down.on_hover_text("Cut later").clicked() {
-                        edits.push(Edit::Apply(Command::MoveLayer {
-                            id: layer.id,
-                            to: index + 1,
-                        }));
-                    }
+                    swatch(ui, layer.color);
+                    ui.vertical(|ui| {
+                        let response = ui.selectable_label(layer.id == current, &layer.name);
+                        if response.double_clicked() {
+                            edits.push(Edit::OpenLayerControl(layer.id));
+                        } else if response.clicked() {
+                            edits.push(Edit::Select(layer.id));
+                        }
+                        ui.weak(format!(
+                            "{} · {} object(s) · {} mm/min · {}%",
+                            mode_name(layer.mode),
+                            counts.get(&layer.id).copied().unwrap_or(0),
+                            number(layer.speed_mm_min),
+                            number(layer.power_percent)
+                        ));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let down = ui.add_enabled(index < last, egui::Button::new("▼").small());
+                        if down.on_hover_text("Cut later").clicked() {
+                            edits.push(Edit::Apply(Command::MoveLayer {
+                                id: layer.id,
+                                to: index + 1,
+                            }));
+                        }
+                        let up = ui.add_enabled(index > 0, egui::Button::new("▲").small());
+                        if up.on_hover_text("Cut earlier").clicked() {
+                            edits.push(Edit::Apply(Command::MoveLayer {
+                                id: layer.id,
+                                to: index - 1,
+                            }));
+                        }
+                        let mut output = layer.output_enabled;
+                        if ui
+                            .checkbox(&mut output, "")
+                            .on_hover_text("Include in output")
+                            .changed()
+                        {
+                            edits.push(Edit::Apply(Command::SetLayerOutput {
+                                id: layer.id,
+                                enabled: output,
+                            }));
+                        }
+                        if ui
+                            .small_button("Edit")
+                            .on_hover_text("Open detailed layer settings")
+                            .clicked()
+                        {
+                            edits.push(Edit::OpenLayerControl(layer.id));
+                        }
+                    });
                 });
-                ui.end_row();
-            }
-        });
+            });
+    }
 }
 
 fn layer_editor(
@@ -227,13 +698,73 @@ fn layer_editor(
                 }));
             }
             ui.end_row();
+
+            if layer.mode == LayerMode::Line {
+                ui.label("Kerf offset");
+                edit_number(
+                    ui,
+                    edits,
+                    layer.kerf_offset_mm,
+                    -10.0..=10.0,
+                    " mm",
+                    0.01,
+                    |offset_mm| Command::SetLayerKerfOffset { id, offset_mm },
+                );
+                ui.end_row();
+
+                ui.label("Cut tabs");
+                let mut tabs = layer.tab_settings;
+                let enabled = ui.checkbox(&mut tabs.enabled, "Leave uncut bridges");
+                if enabled.changed() {
+                    edits.push(Edit::Apply(Command::SetLayerTabSettings {
+                        id,
+                        settings: tabs,
+                    }));
+                }
+                ui.end_row();
+                if tabs.enabled {
+                    ui.label("Tab count");
+                    let count = ui.add(egui::DragValue::new(&mut tabs.count).range(1..=20));
+                    if count.changed() {
+                        edits.push(Edit::Merge(Command::SetLayerTabSettings {
+                            id,
+                            settings: tabs,
+                        }));
+                    }
+                    if count.drag_stopped() {
+                        edits.push(Edit::Seal);
+                    }
+                    ui.end_row();
+                    ui.label("Tab width");
+                    let width = ui.add(
+                        egui::DragValue::new(&mut tabs.width_mm)
+                            .range(0.1..=50.0)
+                            .suffix(" mm")
+                            .speed(0.1),
+                    );
+                    if width.changed() {
+                        edits.push(Edit::Merge(Command::SetLayerTabSettings {
+                            id,
+                            settings: tabs,
+                        }));
+                    }
+                    if width.drag_stopped() {
+                        edits.push(Edit::Seal);
+                    }
+                    ui.end_row();
+                    ui.weak(
+                        "Tabs apply evenly to closed cut paths. Preview shows bridges in amber.",
+                    );
+                    ui.end_row();
+                }
+            }
         });
 
     for warning in limit_warnings(layer, profile) {
         ui.colored_label(ui.visuals().error_fg_color, warning);
     }
-    if layer.mode != LayerMode::Line {
-        ui.weak("Fill and Image layers are not output yet.");
+    if layer.mode == LayerMode::Line && layer.kerf_offset_mm != 0.0 {
+        ui.weak("Closed paths are offset for kerf compensation. Open paths are unchanged.");
     }
     ui.add_space(6.0);
     let assign = ui.add_enabled(
@@ -243,6 +774,101 @@ fn layer_editor(
     if assign.clicked() {
         edits.push(Edit::AssignSelection(id));
     }
+}
+
+fn fill_editor(ui: &mut egui::Ui, layer: &Layer, edits: &mut Vec<Edit>) {
+    let mut settings = layer.fill_settings;
+    let mut changed = false;
+    ui.separator();
+    ui.heading("Vector fill");
+    egui::Grid::new("vector_fill_settings")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Line interval");
+            let interval_response = ui.add(
+                egui::DragValue::new(&mut settings.line_interval_mm)
+                    .range(0.01..=10.0)
+                    .suffix(" mm")
+                    .speed(0.01),
+            );
+            changed |= interval_response.changed();
+            if interval_response.drag_stopped() {
+                edits.push(Edit::Seal);
+            }
+            ui.end_row();
+
+            ui.label("Angle");
+            let angle_response = ui.add(
+                egui::DragValue::new(&mut settings.angle_deg)
+                    .range(-360.0..=360.0)
+                    .suffix("°")
+                    .speed(1.0),
+            );
+            changed |= angle_response.changed();
+            if angle_response.drag_stopped() {
+                edits.push(Edit::Seal);
+            }
+            ui.end_row();
+
+            ui.label("Fill rule");
+            let old_rule = settings.rule;
+            egui::ComboBox::from_id_salt("vector_fill_rule")
+                .selected_text(match settings.rule {
+                    FillRule::EvenOdd => "Even-odd",
+                    FillRule::NonZero => "Non-zero winding",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut settings.rule, FillRule::EvenOdd, "Even-odd");
+                    ui.selectable_value(&mut settings.rule, FillRule::NonZero, "Non-zero winding");
+                });
+            changed |= settings.rule != old_rule;
+            ui.end_row();
+
+            ui.label("Fill grouping");
+            let old_grouping = settings.grouping;
+            egui::ComboBox::from_id_salt("vector_fill_grouping")
+                .selected_text(match settings.grouping {
+                    VectorFillGrouping::AllAtOnce => "All shapes at once",
+                    VectorFillGrouping::Grouped => "Groups together",
+                    VectorFillGrouping::Individual => "Each shape individually",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut settings.grouping,
+                        VectorFillGrouping::AllAtOnce,
+                        "All shapes at once",
+                    );
+                    ui.selectable_value(
+                        &mut settings.grouping,
+                        VectorFillGrouping::Grouped,
+                        "Groups together",
+                    );
+                    ui.selectable_value(
+                        &mut settings.grouping,
+                        VectorFillGrouping::Individual,
+                        "Each shape individually",
+                    );
+                });
+            changed |= settings.grouping != old_grouping;
+            ui.end_row();
+
+            ui.label("Cross-hatch");
+            changed |= ui
+                .checkbox(&mut settings.cross_hatch, "Add perpendicular pass")
+                .changed();
+            ui.end_row();
+        });
+    if changed {
+        edits.push(Edit::Merge(Command::SetLayerFillSettings {
+            id: layer.id,
+            settings,
+        }));
+    }
+    ui.weak(match settings.rule {
+        FillRule::EvenOdd => "Alternating nested contours create holes regardless of direction.",
+        FillRule::NonZero => "Nested contours create holes when their winding directions oppose.",
+    });
 }
 
 /// A `DragValue` that records one undo step per drag. Values outside
@@ -282,6 +908,10 @@ fn run(state: &mut AppState, edit: Edit) {
         Edit::Merge(command) => actions::apply_merged(state, command),
         Edit::Seal => state.history.seal(),
         Edit::Select(id) => state.selected_layer = Some(id),
+        Edit::OpenLayerControl(id) => {
+            state.selected_layer = Some(id);
+            state.layer_control_dialog = Some(id);
+        }
         Edit::AssignSelection(id) => actions::assign_selection(state, id),
     }
 }
@@ -300,6 +930,7 @@ fn mode_name(mode: LayerMode) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn settings_summary(layer: &Layer) -> String {
     let passes = if layer.passes == 1 {
         String::new()

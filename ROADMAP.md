@@ -10,7 +10,7 @@ motion/laser path, safety limits, or project file format). ✅ = done.
 
 ## Status
 
-Last updated: 2026-10-23.
+Last updated: 2026-11-27.
 
 | Phase | Status | Notes |
 |-------|--------|-------|
@@ -21,11 +21,13 @@ Last updated: 2026-10-23.
 | 4. GUI MVP | ✅ Done | **M2 reached** in code: `m2_import_arrange_edit_undo_redo_and_generate`. The manual GUI walkthrough is not recorded |
 | 5. GRBL connection, read-only | 🟡 Code done | The hardware smoke test (5.6) is open: [`docs/hardware/grbl-readonly-smoke.md`](docs/hardware/grbl-readonly-smoke.md) |
 | 6. Machine control and streaming | ⬜ Not started | ⚠️ Hardware gate |
-| 7. Raster engraving | ⬜ Not started | |
+| 7. Raster images and tracing | 🟡 In progress | Raster adjustment controls, per-image scan settings, processed-pixel reuse during moves, and mixed vector/raster G-code generation are implemented locally. Manual image and laser-output checks remain. |
 | 8. Vector fill and cut quality | ⬜ Not started | |
-| 9. Project files | ⬜ Not started | ⚠️ Format proposal first |
-| 10. Editing tools and polish | ⬜ Not started | |
+| 9. Project files | 🟡 Implemented locally | Versioned project save/load code is present; confirm round-trip behavior on the current build |
+| 10. Editing tools and polish | 🟡 In progress | Drawing, node editing, text, modifiers, measurement, and context-menu features are in the local tree; several recent additions still need manual confirmation |
 | 11. Release | ⬜ Not started | |
+
+**Right-side control layout:** the resizable right dock is being kept as the home for task panels. Detailed layer controls open from the layer list; when Phase 6 movement controls are completed, split Move/Jog and Laser/Job controls into dedicated right-dock tabs or sections, following LightBurn's workflow.
 
 ---
 
@@ -179,15 +181,49 @@ board and firmware in the PR.
 
 ---
 
-## Phase 7: Raster engraving
+## Phase 7: Raster images and tracing
 
-**Goal:** photos and bitmaps.
+The work is intentionally split: raster files are tracing inputs first. Raster engraving
+uses the same retained image data later, but is a separate phase and does not block tracing.
 
-- Image import via `image` (`pf-io`) into a grayscale buffer placed in the document.
-- Processing in `pf-core`: brightness/contrast/gamma, invert, resize to the line interval (DPI).
-- Dithering: threshold, Floyd–Steinberg, Jarvis, Stucki, ordered/Bayer, plus a grayscale (variable-S) mode.
-- Scanline G-code in `pf-gcode`: bidirectional, overscan, skipping blank runs with `G0`, `S` per segment.
-- Golden tests on tiny synthetic images (e.g. 8×8 gradients).
+### 7.1 Image input and contour tracing 🟡
+
+**Goal:** import a raster image, preview its vector trace, and add editable vectors.
+**Status:** first implementation is in the local working tree; manual app check is still open.
+
+Use **File → Import Image…**, select the image, then **Tools → Trace Image…** with the image selected.
+
+- ✅ Import PNG, JPEG, BMP, GIF, TIFF, and WebP images (maximum 20 megapixels); retain the original pixels in the project.
+- ✅ Display/select images on the canvas and preserve them through project save/load.
+- ✅ Trace preview with image fade, point display, a draggable/clearable rectangular trace boundary, zoom controls, wheel zoom, and Shift-drag pan.
+- ✅ Brightness cutoff/threshold and transparent-background tracing.
+- ✅ Ignore small traced regions by contour area, adjust curve smoothness, and simplify contour nodes.
+- ✅ Apply contours as grouped editable vector paths; optionally remove the source image.
+- ✅ Exclude raster images from generated laser output until 7.3.
+- ⬜ Manually verify import, trace preview/settings, editing the traced vectors, and save/reopen behavior.
+
+### 7.2 Centerline and sketch tracing 🟡
+
+- ✅ Centerline tracing for line art using Zhang–Suen skeletonization; emits editable open and closed paths with short-path filtering and simplification.
+- ⬜ Manually verify centerline results on thin line drawings, junctions, loops, and noise.
+- ⬜ Spur cleanup controls for centerline output.
+- ✅ Sketch mode for uneven lighting using Sauvola-style local adaptive thresholding; local radius and sensitivity controls, crop-aware sliding window sums, and grouped editable contour output.
+- ⬜ Manually verify sketch results across uneven lighting, transparent images, and large crops; refine quality and processing performance from those results.
+- Sketch spur cleanup and additional sketch-specific controls.
+
+### 7.3 Raster engraving 🟡
+
+**Goal:** engrave photos and bitmaps using retained raster data.
+
+- ✅ Core processing: grayscale pixels, brightness/contrast/gamma, invert, physical resampling to scan interval, threshold, Floyd–Steinberg, Jarvis–Judice–Ninke, Stucki, Bayer 4×4, and grayscale modes.
+- ✅ Project integration: version 9 saves image-processing, vector-fill, kerf, and tab settings on layers; versions 1–8 migrate on load, including conversion of legacy overscan distance to speed-based percentage.
+- ✅ Layer settings controls: Threshold, Ordered, Atkinson, Dither, Stucki, Jarvis, Newsprint, Halftone, Sketch, and Grayscale; mode descriptions and a live style sample; interval and linked DPI, scan angle, halftone cells/angle, brightness, contrast, gamma, enhance radius/amount, negative image, pass-through, bidirectional scan, speed-based overscan, threshold ramp length, fill grouping, dot-width correction, and blank-run skipping.
+- ✅ Scanline G-code: angled scan-grid resampling and rotated path emission, bidirectional scans, work-area-checked overscan, threshold edge ramping, grouped/interleaved raster output, rapid blank-run skips, and per-pixel variable `S` for grayscale.
+- ✅ Mixed vector/raster G-code is emitted in document layer order; preview and frame bounds include raster images.
+- ✅ Processed raster pixels are reused when an unmasked image is moved; changes to its pixels, size, flips, or processing settings invalidate the cache.
+- ⬜ Manual checks with detailed images and a mixed vector/raster job remain.
+- ⬜ Manual checks with angled engraving, pass-through resolution, threshold ramps, and multiple images in each fill-grouping mode.
+- Golden checks on tiny synthetic images (e.g. 8×8 gradients).
 
 **Milestone M4:** engrave a photo.
 
@@ -195,15 +231,20 @@ board and firmware in the PR.
 
 ## Phase 8: Vector fill and cut quality
 
-- Fill mode: scanline hatching of closed shapes (even-odd / non-zero), line interval, angle, cross-hatch.
-- Kerf offset and path offsetting (inward/outward).
-- Better ordering: group by layer priority, minimize travel, cut inner-first.
-- Tabs/bridges for cuts.
+- 🟡 **M1 implemented locally:** Fill layers generate even-odd or non-zero-winding scanline hatching for closed vector shapes. Layer settings include fill rule, all-shapes/grouped/individual fill grouping, line interval, angle, and cross-hatch; canvas preview and job output use matching fill regions.
+- ⬜ Manual verification of fill preview, G-code export, setting persistence, and behavior with intersecting contours is still needed.
+- Fill improvements: further quality and performance refinements.
+- 🟡 **Kerf offset implemented locally:** signed kerf offset on Line layers; closed paths only, nested objects invert direction, preview and G-code share the adjusted geometry. Manual checks remain.
+- Remaining cut-quality work: robustness at sharp/small geometry and user-facing offset preview refinement.
+- 🟡 Bounded deterministic 2-opt improves travel within same-layer, same-nesting-depth paths; layer order and inner-before-outer priority remain. Benchmark and manual checks remain.
+- 🟡 Opt-in cut tabs split closed Line paths into powered cuts and laser-off bridges; layer settings, project persistence, G-code, and amber preview rendering are implemented locally. Manual checks and cut-tab behavior around complex contours remain.
 - Golden tests for every fill variant.
 
 ---
 
-## Phase 9: Project files ⚠️ format proposal first
+## Phase 9: Project files 🟡
+
+**Status:** versioned JSON save/load is implemented locally in `crates/pf-app/src/project.rs`. Versions 1–8 migrate to version 9, including vector-fill grouping and cut-tab settings.
 
 **Goal:** save and reopen work.
 
@@ -216,9 +257,18 @@ board and firmware in the PR.
 
 ## Phase 10: Editing tools and polish
 
+**Status:** in progress. These additions are local work and are not all committed yet.
+
+- ✅ Primary drawing tools, connected lines and snapping, node editing, grouping, and align/array/boolean/offset/rounding modifiers are implemented.
+- ✅ Text creation/editing controls, text-on-path/curving options, measurement, and the initial object context menu are implemented locally.
+- ✅ Right-click menu currently supports cut/copy/paste/duplicate/delete, select all, group/ungroup, and relevant object actions. Clipboard is session-only; nested group structure is not retained.
+- 🟡 Node drag-box selection has been added; manual confirmation is still open.
+- ⬜ Material presets and multiple machine profiles remain planned.
+
 - Drawing tools: rectangle, ellipse, line, polygon, node editing.
 - Text to paths. ⚠️ Needs a font crate (e.g. `ttf-parser`), to be proposed.
 - Align/distribute, arrays (grid/circular), boolean ops (union/difference). ⚠️ Possibly a geometry crate.
+- [x] **10.8 Context menus (initial):** right-click an object to target it, preserve an existing multi-selection when applicable, and access cut/copy/paste/duplicate/delete, select all, group/ungroup, plus relevant Edit Nodes, Edit Text, Trace Image, and Round Corners actions. Clipboard is in-memory for this session; nested group structure is not preserved by copy/paste yet.
 - Material library (named speed/power presets).
 - Multiple machine profiles.
 

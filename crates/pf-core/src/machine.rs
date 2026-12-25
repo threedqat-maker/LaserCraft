@@ -1,8 +1,9 @@
 use thiserror::Error;
 
 use crate::geometry::{Point, Rect};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Origin {
     #[default]
     BottomLeft,

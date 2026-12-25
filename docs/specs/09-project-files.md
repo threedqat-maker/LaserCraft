@@ -1,6 +1,19 @@
-# Project Spec: Phase 9: Project Files ⚠️ Format Proposal First
+# Project Spec: Phase 9: Project Files 🟡 Versioned format started
 
-> **No code ships in this phase until sub-phase 9.1 (the format proposal) is approved.**
+> The existing LaserCraft project format is already in use. Format changes require an explicit migration plan and approval before implementation.
+
+## Current Format Decision
+* New saves use project version 9.
+* Versions 1–8 remain readable. The loader migrates them in memory to version 9 and moves image-processing settings to their shared Image layer.
+* Version 4 stores `RasterSettings` on the Image layer, matching LightBurn's shared layer settings. Migration uses the first image's saved settings for each layer that contains images, and converts the previous millimeter overscan value to a speed-based percentage.
+* Version 5 stores `FillSettings` on each layer: hatch interval, angle, and cross-hatch. Older projects receive the default vector-fill settings.
+* Version 6 adds the `FillRule` to those settings. Older projects use the Even-odd rule.
+* Version 7 stores a signed kerf offset per layer, defaulting to zero for earlier projects.
+* Version 8 adds vector-fill grouping; older projects default to AllAtOnce to preserve their prior fill behavior.
+* Version 9 adds opt-in cut-tab settings per layer; older projects default to tabs disabled.
+* Unknown future versions are rejected before project state is changed.
+* Image, fill, and tab settings missing from an older project use the defaults supplied by their respective `Default` implementations.
+* This migration does not change image bytes, machine limits, hardware behavior, or the existing image adjustment fields.
 
 ## 1. Overview and Goal
 * **Purpose:** Save and reopen complete work sessions (document, layers, images, machine profile)
@@ -57,9 +70,9 @@
 * **Never do:** Never edit a released fixture. Never load a file with a newer version. Never let a project file override the safety maxima. A loaded profile is clamped to the limits and the user is warned.
 
 ## 7. Implementation Phases
-* **9.1 Format proposal (⚠️ approval):** write `docs/project-format.md` covering the schema, versioning, migration strategy, image storage, and safety-limit handling. No code.
+* **9.1 Format proposal:** version 4 preserves shared image-layer settings while translating legacy overscan distance into the speed-based percentage field. Version 5 adds layer-level vector-fill settings; version 6 adds the fill rule; version 7 adds kerf offset; version 8 adds vector-fill grouping; version 9 adds cut-tab settings.
 * **9.2 DTOs and round-trip:** `ProjectFileV1`, the conversions, save/load. Round-trip tests.
-* **9.3 Version handling:** version detection, rejecting future versions, the migration chain skeleton with a test-only v0 → v1 migration.
+* **9.3 Version handling (partially implemented):** version 1 → 2 migration assigns legacy defaults, version 2 → 3 moves settings to layers, and future versions are rejected. Migration fixtures and coverage remain.
 * **9.4 Images:** embedded image storage per the approved proposal. Round-trip tests.
 * **9.5 Fixtures:** frozen v1 fixtures and the fixture test runner.
 * **9.6 GUI:** New/Open/Save/Save As, unsaved-changes prompt, recent files.

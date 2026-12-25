@@ -62,6 +62,7 @@ mod tests {
             power: 10.0,
             passes,
             power_mode: PowerMode::M4Dynamic,
+            tabs: pf_core::TabSettings::default(),
         }
     }
 

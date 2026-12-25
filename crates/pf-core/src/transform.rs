@@ -1,4 +1,5 @@
 use crate::geometry::{EPS, Point, Rect, Vec2, approx_eq};
+use serde::{Deserialize, Serialize};
 
 /// A 2D affine transform stored as a 2×3 matrix:
 ///
@@ -9,7 +10,7 @@ use crate::geometry::{EPS, Point, Rect, Vec2, approx_eq};
 ///
 /// This is the same element order as SVG's `matrix(a b c d e f)`.
 /// Translation (`e`, `f`) is in mm.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Transform {
     pub a: f64,
     pub b: f64,

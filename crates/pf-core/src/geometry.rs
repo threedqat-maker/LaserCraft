@@ -2,6 +2,7 @@
 
 use std::ops::{Add, Mul, Neg, Sub};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Default tolerance for floating-point comparisons (mm).
@@ -23,13 +24,15 @@ pub enum GeometryError {
     NoCurrentPoint,
     #[error("invalid flattening tolerance {0}: must be finite and greater than zero")]
     InvalidTolerance(f64),
+    #[error("invalid vector fill settings: {0}")]
+    InvalidFillSettings(String),
 }
 
 pub fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
     (a - b).abs() <= eps
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Point {
     pub x: f64, // mm
     pub y: f64, // mm
@@ -58,7 +61,7 @@ impl Point {
 
 /// A displacement in the plane. Kept distinct from `Point` so that
 /// transforms can treat translations correctly.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Vec2 {
     pub x: f64, // mm
     pub y: f64, // mm
@@ -158,7 +161,7 @@ impl Neg for Vec2 {
 }
 
 /// Axis-aligned bounding box. Constructors guarantee `min <= max` on both axes.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Rect {
     pub min: Point, // mm, bottom-left corner
     pub max: Point, // mm, top-right corner

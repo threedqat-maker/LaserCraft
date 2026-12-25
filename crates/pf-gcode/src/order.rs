@@ -52,27 +52,113 @@ fn order_layer(toolpaths: Vec<Toolpath>, start: Point) -> Vec<Toolpath> {
         }
     }
 
+    let nesting_depth: Vec<_> = outers.iter().map(Vec::len).collect();
     let mut slots: Vec<Option<Toolpath>> = toolpaths.into_iter().map(Some).collect();
     let mut ordered = Vec::with_capacity(n);
+    let mut ordered_depth = Vec::with_capacity(n);
     let mut position = start;
     while let Some((index, reverse)) = nearest_ready(&slots, &uncut_inside, position) {
-        let Some(mut toolpath) = slots[index].take() else {
+        let Some(toolpath) = slots[index].take() else {
             break;
         };
-        if reverse {
-            toolpath.points.reverse();
-        }
+        let end = if reverse {
+            toolpath.points.first()
+        } else {
+            toolpath.points.last()
+        };
         for &outer in &outers[index] {
             uncut_inside[outer] -= 1;
         }
-        if let Some(&end) = toolpath.points.last() {
+        if let Some(&end) = end {
             position = end;
         }
         ordered.push(toolpath);
+        ordered_depth.push(nesting_depth[index]);
     }
     // Unreachable while containment is acyclic; kept so nothing is ever dropped.
-    ordered.extend(slots.into_iter().flatten());
-    ordered
+    for (index, path) in slots.into_iter().enumerate() {
+        if let Some(path) = path {
+            ordered.push(path);
+            ordered_depth.push(nesting_depth[index]);
+        }
+    }
+    improve_order(ordered, &ordered_depth, start)
+}
+
+/// Bounded 2-opt pass over independent paths at the same containment depth.
+/// Restricting reversals this way preserves inner-before-outer cutting.
+fn improve_order(paths: Vec<Toolpath>, nesting_depth: &[usize], start: Point) -> Vec<Toolpath> {
+    const MAX_PATHS: usize = 256;
+    const MAX_PASSES: usize = 4;
+    if paths.len() < 4 || paths.len() > MAX_PATHS {
+        return orient_paths(paths, start);
+    }
+
+    let mut order: Vec<_> = (0..paths.len()).collect();
+    for _ in 0..MAX_PASSES {
+        let mut best_cost = route_cost(&order, &paths, start);
+        let mut best_order = order.clone();
+        for first in 0..order.len() - 1 {
+            for last in first + 1..order.len() {
+                let depth = nesting_depth[order[first]];
+                if order[first..=last]
+                    .iter()
+                    .any(|&index| nesting_depth[index] != depth)
+                {
+                    continue;
+                }
+                let mut candidate = order.clone();
+                candidate[first..=last].reverse();
+                let cost = route_cost(&candidate, &paths, start);
+                if cost + 1e-6 < best_cost {
+                    best_cost = cost;
+                    best_order = candidate;
+                }
+            }
+        }
+        if best_order == order {
+            break;
+        }
+        order = best_order;
+    }
+    let ordered = order
+        .into_iter()
+        .map(|index| paths[index].clone())
+        .collect();
+    orient_paths(ordered, start)
+}
+
+fn route_cost(order: &[usize], paths: &[Toolpath], start: Point) -> f64 {
+    let mut position = start;
+    let mut distance = 0.0;
+    for &index in order {
+        let path = &paths[index];
+        let (entry, reverse) = entry_distance(path, position);
+        distance += entry;
+        let end = if reverse {
+            path.points.first()
+        } else {
+            path.points.last()
+        };
+        if let Some(&end) = end {
+            position = end;
+        }
+    }
+    distance
+}
+
+fn orient_paths(mut paths: Vec<Toolpath>, start: Point) -> Vec<Toolpath> {
+    let mut position = start;
+    for path in &mut paths {
+        let (_, reverse) = entry_distance(path, position);
+        if reverse {
+            path.points.reverse();
+        }
+        if let Some(&end) = path.points.last() {
+            position = end;
+        }
+    }
+    paths
 }
 
 fn nearest_ready(
@@ -182,6 +268,7 @@ mod tests {
             power: 10.0,
             passes: 1,
             power_mode: PowerMode::M4Dynamic,
+            tabs: pf_core::TabSettings::default(),
         }
     }
 
